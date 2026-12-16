@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import shutil
 import threading
 import uuid
@@ -51,6 +53,10 @@ SKIP_SCAN_DIRS = {
     ".Trash-1000",
     "lost+found",
 }
+PREF_COOKIE = "sd_pref_id"
+PREF_COOKIE_MAX_AGE = 60 * 60 * 24 * 365 * 5
+PREF_MAX_BYTES = 64 * 1024
+PREF_CLIENT_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 def _validation_message(exc: ValidationError) -> str:
@@ -282,6 +288,54 @@ def create_app(
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html", media_type="text/html; charset=utf-8")
+
+    def _preference_client(request: Request) -> tuple[str, bool]:
+        raw = request.cookies.get(PREF_COOKIE) or ""
+        if PREF_CLIENT_RE.fullmatch(raw):
+            return raw, False
+        return uuid.uuid4().hex, True
+
+    def _preference_response(payload: dict, client_id: str, is_new: bool) -> JSONResponse:
+        response = JSONResponse(payload)
+        if is_new:
+            response.set_cookie(
+                PREF_COOKIE,
+                client_id,
+                max_age=PREF_COOKIE_MAX_AGE,
+                httponly=True,
+                samesite="lax",
+                path="/",
+            )
+        return response
+
+    @app.get("/api/preferences")
+    def get_preferences(request: Request) -> JSONResponse:
+        """Per-browser backup of default form options (localStorage fallback)."""
+        client_id, is_new = _preference_client(request)
+        prefs = {} if is_new else manager.store.get_ui_preferences(client_id)
+        return _preference_response({"preferences": prefs}, client_id, is_new)
+
+    @app.put("/api/preferences")
+    async def put_preferences(request: Request) -> JSONResponse:
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > PREF_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="默认选项内容过大。")
+        try:
+            body = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail="请求格式无效。") from exc
+        if not isinstance(body, dict) or not isinstance(body.get("preferences"), dict):
+            raise HTTPException(status_code=400, detail="参数格式无效。")
+        prefs = body["preferences"]
+        try:
+            encoded = json.dumps(prefs, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="参数格式无效。") from exc
+        if len(encoded.encode("utf-8")) > PREF_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="默认选项内容过大。")
+        client_id, is_new = _preference_client(request)
+        manager.store.save_ui_preferences(client_id, prefs)
+        return _preference_response({"saved": True}, client_id, is_new)
 
     def nas_status_payload() -> dict:
         required = mounter.required

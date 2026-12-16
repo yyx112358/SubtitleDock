@@ -1066,3 +1066,45 @@ def test_nas_folder_browser_and_inbox_selection(settings, tmp_path, monkeypatch)
         missing = client.post("/api/nas/inbox", json={"path": "videos/nope"})
         assert missing.status_code == 400
         assert mounter.selected_subpath == "videos/batch"
+
+
+def test_ui_preferences_backup_roundtrip(settings):
+    settings.ensure_dirs()
+    prefs = {
+        "targetLang": "ja",
+        "sourceLang": "en",
+        "outputMode": "replace",
+        "model": "large-v3",
+        "vadFilter": True,
+        "glossary": "术语A=Glossary A",
+        "asr": {"beam_size": 3},
+        "previewTranslation": False,
+        "skipProcessed": True,
+    }
+    with _client(settings) as client:
+        first = client.get("/api/preferences")
+        assert first.status_code == 200
+        assert first.json() == {"preferences": {}}
+        client_id = client.cookies.get("sd_pref_id")
+        assert client_id and len(client_id) == 32
+
+        saved = client.put("/api/preferences", json={"preferences": prefs})
+        assert saved.status_code == 200
+        assert saved.json() == {"saved": True}
+        assert client.get("/api/preferences").json()["preferences"] == prefs
+
+        assert client.put("/api/preferences", json={"bad": 1}).status_code == 400
+        too_big = client.put(
+            "/api/preferences", json={"preferences": {"glossary": "x" * 70000}}
+        )
+        assert too_big.status_code == 413
+
+    # A fresh app instance with the retained browser cookie still reads the
+    # backup (this covers localStorage being cleared or not flushed).
+    with _client(settings) as second:
+        assert second.get("/api/preferences").json() == {"preferences": {}}
+        restored = second.get(
+            "/api/preferences", headers={"Cookie": f"sd_pref_id={client_id}"}
+        )
+        assert restored.status_code == 200
+        assert restored.json()["preferences"] == prefs

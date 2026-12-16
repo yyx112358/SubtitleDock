@@ -536,43 +536,89 @@ function collectOptions() {
   };
 }
 
-function savePreferences() {
+function collectPreferences() {
+  const prefs = {};
+  for (const [key, selector] of Object.entries(PREF_FIELDS)) {
+    const node = $(selector);
+    if (node) prefs[key] = node.value;
+  }
+  const modelSelect = $("#modelSelect");
+  if (modelSelect && modelSelect.value) prefs.model = modelSelect.value;
+  const vadFilter = $("#vadFilter");
+  if (vadFilter) prefs.vadFilter = vadFilter.checked;
+  const glossary = $("#glossary");
+  if (glossary) prefs.glossary = glossary.value;
+  const asrPrefs = {};
+  for (const node of asrInputNodes()) {
+    const key = node.dataset.asrKey;
+    if (key && (node.value || "").trim() !== "") asrPrefs[key] = node.value;
+  }
+  prefs.asr = asrPrefs;
+  prefs.previewTranslation = Boolean(
+    $("#previewTranslation") && $("#previewTranslation").checked
+  );
+  prefs.skipProcessed = Boolean($("#skipProcessed") && $("#skipProcessed").checked);
+  return prefs;
+}
+
+function writeLocalPreferences(prefs) {
   try {
-    const prefs = {};
-    for (const [key, selector] of Object.entries(PREF_FIELDS)) {
-      const node = $(selector);
-      if (node) prefs[key] = node.value;
-    }
-    const modelSelect = $("#modelSelect");
-    if (modelSelect && modelSelect.value) prefs.model = modelSelect.value;
-    const vadFilter = $("#vadFilter");
-    if (vadFilter) prefs.vadFilter = vadFilter.checked;
-    const glossary = $("#glossary");
-    if (glossary) prefs.glossary = glossary.value;
-    const asrPrefs = {};
-    for (const node of asrInputNodes()) {
-      const key = node.dataset.asrKey;
-      if (key && (node.value || "").trim() !== "") asrPrefs[key] = node.value;
-    }
-    prefs.asr = asrPrefs;
-    prefs.previewTranslation = Boolean(
-      $("#previewTranslation") && $("#previewTranslation").checked
-    );
-    prefs.skipProcessed = Boolean($("#skipProcessed") && $("#skipProcessed").checked);
     localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
   } catch (err) {
     /* storage may be unavailable (private mode) */
   }
 }
 
-function restorePreferences() {
-  let prefs = null;
+function readLocalPreferences() {
   try {
-    prefs = JSON.parse(localStorage.getItem(PREF_KEY) || "null");
+    const prefs = JSON.parse(localStorage.getItem(PREF_KEY) || "null");
+    if (prefs && typeof prefs === "object" && !Array.isArray(prefs)) return prefs;
   } catch (err) {
-    prefs = null;
+    /* storage may be unavailable or contain invalid JSON */
   }
-  if (!prefs || typeof prefs !== "object") return;
+  return null;
+}
+
+let prefsSyncTimer = null;
+let prefsSyncPending = null;
+let prefsPageHideBound = false;
+
+function flushPreferenceSync() {
+  if (prefsSyncTimer) {
+    clearTimeout(prefsSyncTimer);
+    prefsSyncTimer = null;
+  }
+  const prefs = prefsSyncPending;
+  prefsSyncPending = null;
+  if (!prefs) return;
+  try {
+    fetch("/api/preferences", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preferences: prefs }),
+      credentials: "same-origin",
+      keepalive: true,
+    }).catch(() => {});
+  } catch (err) {
+    /* keep localStorage; server backup is best-effort */
+  }
+}
+
+function schedulePreferenceSync(prefs, delayMs) {
+  prefsSyncPending = prefs;
+  if (prefsSyncTimer) clearTimeout(prefsSyncTimer);
+  prefsSyncTimer = setTimeout(flushPreferenceSync, delayMs == null ? 250 : delayMs);
+}
+
+function savePreferences() {
+  const prefs = collectPreferences();
+  writeLocalPreferences(prefs);
+  schedulePreferenceSync(prefs, 250);
+}
+
+function restorePreferences(loaded) {
+  const prefs = loaded !== undefined ? loaded : readLocalPreferences();
+  if (!prefs || typeof prefs !== "object" || Array.isArray(prefs)) return;
   for (const [key, selector] of Object.entries(PREF_FIELDS)) {
     const node = $(selector);
     const value = prefs[key];
@@ -622,8 +668,9 @@ function updateLanguageHint() {
   }
 }
 
-function initPreferences() {
-  restorePreferences();
+async function initPreferences() {
+  const localPrefs = readLocalPreferences();
+  if (localPrefs) restorePreferences(localPrefs);
   const bind = (selector) => {
     const node = $(selector);
     if (!node) return;
@@ -654,7 +701,47 @@ function initPreferences() {
       showToast("已恢复服务端默认高级参数", "success");
     });
   }
+  if (!prefsPageHideBound) {
+    prefsPageHideBound = true;
+    window.addEventListener("pagehide", flushPreferenceSync);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) flushPreferenceSync();
+    });
+  }
   updateLanguageHint();
+  let controller = null;
+  let timer = null;
+  try {
+    if (typeof AbortController !== "undefined") {
+      controller = new AbortController();
+      timer = setTimeout(() => controller.abort(), 2500);
+    }
+    const response = await fetch("/api/preferences", {
+      cache: "no-store",
+      credentials: "same-origin",
+      signal: controller ? controller.signal : undefined,
+    });
+    if (!response.ok) return;
+    const data = await response.json();
+    const serverPrefs = data && data.preferences;
+    if (!serverPrefs || typeof serverPrefs !== "object" || Array.isArray(serverPrefs)) return;
+    if (!localPrefs) {
+      // localStorage was cleared/unavailable: recover the saved backup.
+      if (Object.keys(serverPrefs).length > 0) {
+        restorePreferences(serverPrefs);
+        writeLocalPreferences(serverPrefs);
+        updateLanguageHint();
+      }
+      return;
+    }
+    if (JSON.stringify(serverPrefs) !== JSON.stringify(localPrefs)) {
+      schedulePreferenceSync(localPrefs, 0);
+    }
+  } catch (err) {
+    /* local preferences already applied; backup sync retries on next change */
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function initModelSelect(defaultModel) {
@@ -2293,7 +2380,7 @@ async function startApp() {
   } catch (err) {
     showToast(`无法连接后端服务：${err.message}`);
   }
-  initPreferences();
+  await initPreferences();
   await Promise.all([loadInbox(), refreshJobs()]);
 
   setInterval(() => {

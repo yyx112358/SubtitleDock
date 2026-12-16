@@ -199,6 +199,15 @@ class JobStore:
                     "CREATE INDEX IF NOT EXISTS idx_jobs_dedupe "
                     "ON jobs(input_path, options_key, status)"
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS ui_preferences (
+                        client_id TEXT PRIMARY KEY,
+                        payload_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
                 conn.commit()
 
     @staticmethod
@@ -432,6 +441,38 @@ class JobStore:
                     "SELECT * FROM jobs ORDER BY rowid DESC LIMIT ?", (int(limit),)
                 ).fetchall()
         return [self._row_to_record(row) for row in rows]
+
+    def get_ui_preferences(self, client_id: str) -> dict:
+        """Return per-browser default form preferences stored for backup."""
+        with self._lock:
+            with closing(self._connect()) as conn:
+                row = conn.execute(
+                    "SELECT payload_json FROM ui_preferences WHERE client_id = ?",
+                    (client_id,),
+                ).fetchone()
+        if row is None:
+            return {}
+        try:
+            data = json.loads(row["payload_json"])
+        except (TypeError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def save_ui_preferences(self, client_id: str, prefs: dict) -> None:
+        encoded = json.dumps(prefs, ensure_ascii=False, separators=(",", ":"))
+        with self._lock:
+            with closing(self._connect()) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO ui_preferences (client_id, payload_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(client_id) DO UPDATE SET
+                        payload_json = excluded.payload_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (client_id, encoded, utc_now_iso()),
+                )
+                conn.commit()
 
     def queued_ids(self) -> list[str]:
         with self._lock:
