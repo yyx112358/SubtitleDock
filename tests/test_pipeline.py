@@ -1,0 +1,773 @@
+from __future__ import annotations
+
+import shutil
+import threading
+from dataclasses import replace
+
+import pytest
+
+import subtitledock.pipeline as pipeline
+from conftest import requires_ffmpeg
+from subtitledock.errors import JobCancelled, ReplaceFallback
+from subtitledock.media import probe_media
+from subtitledock.schemas import JobParams, Stage
+from subtitledock.types import Segment, Transcript, Word
+
+
+@requires_ffmpeg
+def test_pipeline_with_fake_asr_and_translator_muxes_soft_subtitles(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    def fake_transcribe(
+        settings_arg, model_name, audio_path, language, duration, progress_cb, cancel_check,
+        checkpoint_path=None,
+    ):
+        cancel_check()
+        progress_cb(0.5, latest_text="Hello", latest_start=0.0, latest_end=0.6)
+        progress_cb(1.0, latest_text="Hello world", latest_start=0.0, latest_end=1.2)
+        return Transcript(
+            language="en",
+            language_probability=0.99,
+            duration=duration,
+            segments=[
+                Segment(
+                    start=0.0,
+                    end=1.2,
+                    text="Hello world",
+                    words=[Word(0.0, 0.6, "Hello"), Word(0.6, 1.2, " world")],
+                )
+            ],
+        )
+
+    class FakeTranslator:
+        def __init__(self, settings_arg):
+            self.warnings = []
+            self.usage = {
+                "prompt_tokens": 120,
+                "completion_tokens": 30,
+                "total_tokens": 150,
+                "cached_tokens": 80,
+                "requests": 2,
+            }
+
+        def translate(self, cues, **kwargs):
+            kwargs["progress_cb"](1.0)
+            kwargs["cancel_check"]()
+            live_cb = kwargs.get("live_cb")
+            if live_cb is not None:
+                live_cb(cues[-1].text, "你好，世界", 1.0, cues[-1].start, cues[-1].end)
+            return [replace(cue, text="你好，世界", lines=[]) for cue in cues]
+
+    monkeypatch.setattr(pipeline, "transcribe_audio", fake_transcribe)
+    monkeypatch.setattr(pipeline, "LLMTranslator", FakeTranslator)
+
+    reports: list[tuple[Stage, float]] = []
+    live_details: list[dict] = []
+
+    def report(stage, progress, **details):
+        reports.append((stage, progress))
+        if details:
+            live_details.append(details)
+
+    work_dir = tmp_path / "work"
+    output_dir = tmp_path / "output"
+    result = pipeline.run_pipeline(
+        sample_video,
+        JobParams(target_lang="zh", source_lang="auto", mux=True),
+        settings,
+        work_dir,
+        output_dir,
+        report,
+        lambda: None,
+    )
+
+    assert result.translated is True
+    assert result.detected_language == "en"
+    assert {artifact.kind for artifact in result.artifacts} == {"subtitle", "video", "transcript"}
+    srt = output_dir / "sample video.zh.srt"
+    mp4 = output_dir / "sample video.zh.mp4"
+    transcript = output_dir / "sample video.transcript.json"
+    assert srt.is_file() and mp4.is_file() and transcript.is_file()
+    assert "你好，世界" in srt.read_text(encoding="utf-8")
+    assert passed_stage(reports, Stage.TRANSLATING)
+    assert passed_stage(reports, Stage.MUXING)
+
+    progress_values = [progress for _, progress in reports]
+    assert progress_values == sorted(progress_values)
+    assert any(item.get("latest_source_text") == "Hello world" for item in live_details)
+    assert any(item.get("latest_translation_text") == "你好，世界" for item in live_details)
+    assert any(item.get("detected_language") == "en" for item in live_details)
+    assert any(
+        item.get("latest_start") == 0.0 and item.get("latest_end") == 1.2
+        for item in live_details
+    )
+    assert result.llm_prompt_tokens == 120
+    assert result.llm_completion_tokens == 30
+    assert result.llm_total_tokens == 150
+    assert result.llm_cached_tokens == 80
+    assert result.llm_requests == 2
+    assert any(item.get("llm_total_tokens") == 150 for item in live_details)
+
+    output_info = probe_media(mp4)
+    assert output_info.has_video and output_info.has_audio
+
+
+def passed_stage(reports, stage):
+    return any(reported_stage == stage for reported_stage, _ in reports)
+
+
+@requires_ffmpeg
+def test_pipeline_sidecar_writes_srt_next_to_input_without_copying_video(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    def fake_transcribe(
+        settings_arg, model_name, audio_path, language, duration, progress_cb, cancel_check,
+        checkpoint_path=None,
+    ):
+        cancel_check()
+        progress_cb(1.0, latest_text="Hello world")
+        return Transcript(
+            language="en",
+            language_probability=0.99,
+            duration=duration,
+            segments=[
+                Segment(
+                    start=0.0,
+                    end=1.2,
+                    text="Hello world",
+                    words=[Word(0.0, 0.6, "Hello"), Word(0.6, 1.2, " world")],
+                )
+            ],
+        )
+
+    monkeypatch.setattr(pipeline, "transcribe_audio", fake_transcribe)
+    output_dir = tmp_path / "sidecar-output"
+    result = pipeline.run_pipeline(
+        sample_video,
+        JobParams(
+            target_lang="en",
+            source_lang="en",
+            mux=True,
+            output_mode="sidecar",
+        ),
+        settings,
+        tmp_path / "sidecar-work",
+        output_dir,
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+
+    sidecar = sample_video.parent / "sample video.en.srt"
+    assert sidecar.is_file()
+    assert "Hello world" in sidecar.read_text(encoding="utf-8")
+    assert {artifact.kind for artifact in result.artifacts} == {"subtitle", "transcript"}
+    assert not (output_dir / "sample video.en.mp4").exists()
+    assert any("原视频同目录" in warning for warning in result.warnings)
+
+
+@requires_ffmpeg
+def test_pipeline_per_job_vad_override(settings, sample_video, tmp_path, monkeypatch):
+    settings.asr_vad_filter = True
+    seen: dict[str, object] = {}
+
+    def fake_transcribe(
+        settings_arg, model_name, audio_path, language, duration, progress_cb, cancel_check,
+        checkpoint_path=None,
+    ):
+        seen["vad"] = settings_arg.asr_vad_filter
+        seen["advanced"] = {
+            "no_speech_threshold": settings_arg.asr_no_speech_threshold,
+            "log_prob_threshold": settings_arg.asr_log_prob_threshold,
+            "hallucination_silence_threshold": settings_arg.asr_hallucination_silence_threshold,
+            "repetition_penalty": settings_arg.asr_repetition_penalty,
+            "no_repeat_ngram_size": settings_arg.asr_no_repeat_ngram_size,
+            "vad_threshold": settings_arg.asr_vad_threshold,
+            "vad_min_silence_ms": settings_arg.asr_vad_min_silence_ms,
+            "vad_speech_pad_ms": settings_arg.asr_vad_speech_pad_ms,
+            "language_detection_segments": settings_arg.asr_language_detection_segments,
+            "initial_prompt": settings_arg.asr_initial_prompt,
+        }
+        progress_cb(1.0, latest_text="Hello")
+        return Transcript(
+            language="en",
+            language_probability=0.99,
+            duration=duration,
+            segments=[
+                Segment(
+                    start=0.0,
+                    end=1.2,
+                    text="Hello",
+                    words=[Word(0.0, 1.2, "Hello")],
+                )
+            ],
+        )
+
+    monkeypatch.setattr(pipeline, "transcribe_audio", fake_transcribe)
+    pipeline.run_pipeline(
+        sample_video,
+        JobParams(
+            target_lang="en",
+            source_lang="en",
+            vad_filter=False,
+            mux=False,
+            asr={
+                "no_speech_threshold": 0.45,
+                "log_prob_threshold": -1.3,
+                "hallucination_silence_threshold": 2.5,
+                "repetition_penalty": 1.15,
+                "no_repeat_ngram_size": 4,
+                "vad_threshold": 0.6,
+                "vad_min_silence_ms": 800,
+                "vad_speech_pad_ms": 250,
+                "language_detection_segments": 3,
+                "initial_prompt": "人物名：测试",
+            },
+        ),
+        settings,
+        tmp_path / "work",
+        tmp_path / "output",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    assert seen["vad"] is False
+    assert settings.asr_vad_filter is True
+    assert seen["advanced"] == {  # noqa: E501
+        "no_speech_threshold": 0.45,
+        "log_prob_threshold": -1.3,
+        "hallucination_silence_threshold": 2.5,
+        "repetition_penalty": 1.15,
+        "no_repeat_ngram_size": 4,
+        "vad_threshold": 0.6,
+        "vad_min_silence_ms": 800,
+        "vad_speech_pad_ms": 250,
+        "language_detection_segments": 3,
+        "initial_prompt": "人物名：测试",
+    }
+
+
+def test_exclusive_stage_serializes_and_reports_waiting():
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    second_waiting = threading.Event()
+    order: list[str] = []
+
+    def first():
+        with pipeline._exclusive_stage(Stage.TRANSLATING, lambda: None):
+            first_entered.set()
+            release_first.wait(5.0)
+            order.append("first")
+
+    def second():
+        with pipeline._exclusive_stage(
+            Stage.TRANSLATING, lambda: None, on_wait=second_waiting.set
+        ):
+            order.append("second")
+
+    thread1 = threading.Thread(target=first)
+    thread2 = threading.Thread(target=second)
+    thread1.start()
+    assert first_entered.wait(2.0)
+    thread2.start()
+    assert second_waiting.wait(2.0)
+    assert order == []
+    release_first.set()
+    thread1.join(2.0)
+    thread2.join(2.0)
+    assert order == ["first", "second"]
+
+
+def test_exclusive_stage_wait_can_be_cancelled():
+    lock = pipeline._STAGE_LOCKS[Stage.MUXING]
+    assert lock.acquire(timeout=1.0)
+    try:
+        def cancel() -> None:
+            raise JobCancelled()
+
+        with pytest.raises(JobCancelled):
+            with pipeline._exclusive_stage(Stage.MUXING, cancel):
+                pass
+    finally:
+        lock.release()
+    # The lock must still be usable after a cancelled waiter.
+    with pipeline._exclusive_stage(Stage.MUXING, lambda: None):
+        pass
+
+
+@requires_ffmpeg
+def test_pipeline_reuses_cached_transcript_on_resume(settings, sample_video, tmp_path, monkeypatch):
+    calls = {"asr": 0}
+
+    def fake_transcribe(
+        settings_arg, model_name, audio_path, language, duration, progress_cb, cancel_check,
+        checkpoint_path=None,
+    ):
+        calls["asr"] += 1
+        progress_cb(1.0, latest_text="Hello", latest_start=0.0, latest_end=1.2)
+        return Transcript(
+            language="en",
+            language_probability=0.99,
+            duration=duration,
+            segments=[
+                Segment(
+                    start=0.0,
+                    end=1.2,
+                    text="Hello",
+                    words=[Word(0.0, 1.2, "Hello")],
+                )
+            ],
+        )
+
+    class FakeTranslator:
+        def __init__(self, settings_arg):
+            self.warnings = []
+
+        def translate(self, cues, **kwargs):
+            kwargs["progress_cb"](1.0)
+            return [replace(cue, text="你好，世界", lines=[]) for cue in cues]
+
+    monkeypatch.setattr(pipeline, "transcribe_audio", fake_transcribe)
+    monkeypatch.setattr(pipeline, "LLMTranslator", FakeTranslator)
+    params = JobParams(target_lang="zh", source_lang="en", mux=False)
+    work_dir = tmp_path / "work"
+    output_dir = tmp_path / "output"
+    for _ in range(2):
+        result = pipeline.run_pipeline(
+            sample_video,
+            params,
+            settings,
+            work_dir,
+            output_dir,
+            lambda *args, **kwargs: None,
+            lambda: None,
+        )
+        assert result.detected_language == "en"
+        assert result.translated is True
+    assert calls["asr"] == 1
+    assert (work_dir / "transcript.json").is_file()
+
+
+@requires_ffmpeg
+def test_pipeline_preview_translates_during_asr_and_reports_full_usage(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    texts = ["Line one", "Line two", "Line three", "Line four"]
+
+    def fake_transcribe(
+        settings_arg, model_name, audio_path, language, duration, progress_cb, cancel_check,
+        checkpoint_path=None,
+    ):
+        for index, text in enumerate(texts):
+            start = index * 0.4
+            end = start + 0.4
+            progress_cb(
+                (index + 1) / len(texts),
+                latest_text=text,
+                latest_start=start,
+                latest_end=end,
+                detected_language="en",
+            )
+        return Transcript(
+            language="en",
+            language_probability=0.99,
+            duration=duration,
+            segments=[
+                Segment(
+                    start=index * 0.4,
+                    end=index * 0.4 + 0.4,
+                    text=text,
+                    words=[Word(index * 0.4, index * 0.4 + 0.4, text)],
+                )
+                for index, text in enumerate(texts)
+            ],
+        )
+
+    preview_calls: list[str] = []
+
+    class FakeTranslator:
+        instances = 0
+
+        def __init__(self, settings_arg):
+            FakeTranslator.instances += 1
+            self.warnings = []
+            if FakeTranslator.instances == 1:
+                self.usage = {
+                    "prompt_tokens": 50,
+                    "completion_tokens": 10,
+                    "total_tokens": 60,
+                    "cached_tokens": 0,
+                    "requests": 1,
+                }
+            else:
+                self.usage = {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 30,
+                    "total_tokens": 150,
+                    "cached_tokens": 80,
+                    "requests": 2,
+                }
+
+        def translate_block(self, text, **kwargs):
+            preview_calls.append(text)
+            lines = text.splitlines()
+            return "\n".join(f"临时译文{index}" for index in range(1, len(lines) + 1))
+
+        def translate(self, cues, **kwargs):
+            kwargs["progress_cb"](1.0)
+            kwargs["cancel_check"]()
+            return [replace(cue, text="最终译文", lines=[]) for cue in cues]
+
+    monkeypatch.setattr(pipeline, "transcribe_audio", fake_transcribe)
+    monkeypatch.setattr(pipeline, "LLMTranslator", FakeTranslator)
+
+    preview_settings = settings.model_copy(update={"preview_translation_segments": 2})
+    reports: list[tuple[Stage, float, dict]] = []
+    work_dir = tmp_path / "preview-work"
+    output_dir = tmp_path / "preview-output"
+    result = pipeline.run_pipeline(
+        sample_video,
+        JobParams(target_lang="zh", source_lang="en", mux=False),
+        preview_settings,
+        work_dir,
+        output_dir,
+        lambda stage, progress, **details: reports.append((stage, progress, details)),
+        lambda: None,
+    )
+
+    assert preview_calls == ["Line one\nLine two", "Line three\nLine four"]
+    preview_events = [
+        details
+        for stage, _, details in reports
+        if stage == Stage.TRANSCRIBING and details.get("latest_translation_text")
+    ]
+    assert preview_events
+    assert preview_events[-1]["latest_translation_text"] == "临时译文1\n临时译文2"
+    assert preview_events[-1]["latest_translation_start"] == 0.8
+    assert preview_events[-1]["latest_translation_end"] == 1.6
+    assert result.translated is True
+    assert result.llm_prompt_tokens == 170
+    assert result.llm_completion_tokens == 40
+    assert result.llm_total_tokens == 210
+    assert result.llm_cached_tokens == 80
+    assert result.llm_requests == 3
+    srt = output_dir / "sample video.zh.srt"
+    assert "最终译文" in srt.read_text(encoding="utf-8")
+    assert "临时译文" not in srt.read_text(encoding="utf-8")
+
+
+@requires_ffmpeg
+def test_pipeline_bilingual_srt_contains_source_and_translation(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    def fake_transcribe(
+        settings_arg, model_name, audio_path, language, duration, progress_cb, cancel_check,
+        checkpoint_path=None,
+    ):
+        cancel_check()
+        progress_cb(1.0, latest_text="Hello world")
+        return Transcript(
+            language="en",
+            language_probability=0.99,
+            duration=duration,
+            segments=[
+                Segment(
+                    start=0.0,
+                    end=1.2,
+                    text="Hello world",
+                    words=[Word(0.0, 0.6, "Hello"), Word(0.6, 1.2, " world")],
+                )
+            ],
+        )
+
+    class FakeTranslator:
+        def __init__(self, settings_arg):
+            self.warnings = []
+            self.usage = {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+                "cached_tokens": 0,
+                "requests": 1,
+            }
+
+        def translate(self, cues, **kwargs):
+            kwargs["progress_cb"](1.0)
+            kwargs["cancel_check"]()
+            return [
+                replace(cue, source_text=cue.text, text="你好，世界", lines=[])
+                for cue in cues
+            ]
+
+    monkeypatch.setattr(pipeline, "transcribe_audio", fake_transcribe)
+    monkeypatch.setattr(pipeline, "LLMTranslator", FakeTranslator)
+    output_dir = tmp_path / "bilingual-output"
+    result = pipeline.run_pipeline(
+        sample_video,
+        JobParams(target_lang="zh", source_lang="en", mux=False, bilingual=True),
+        settings,
+        tmp_path / "bilingual-work",
+        output_dir,
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    srt_path = output_dir / "sample video.zh.srt"
+    assert srt_path.is_file()
+    text = srt_path.read_text(encoding="utf-8")
+    assert "Hello world\n你好，世界" in text
+    assert result.translated is True
+
+
+@requires_ffmpeg
+def test_pipeline_preview_translation_can_be_disabled_per_job(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    def fake_transcribe(
+        settings_arg, model_name, audio_path, language, duration, progress_cb, cancel_check,
+        checkpoint_path=None,
+    ):
+        cancel_check()
+        for index in range(3):
+            progress_cb((index + 1) / 3, latest_text=f"Line {index}", latest_start=0.0, latest_end=0.4)
+        return Transcript(
+            language="en",
+            language_probability=0.99,
+            duration=duration,
+            segments=[
+                Segment(
+                    start=0.0,
+                    end=1.0,
+                    text="Hello world",
+                    words=[Word(0.0, 0.6, "Hello"), Word(0.6, 1.0, " world")],
+                )
+            ],
+        )
+
+    class FakeTranslator:
+        def __init__(self, settings_arg):
+            self.warnings = []
+            self.usage = {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+                "cached_tokens": 0,
+                "requests": 1,
+            }
+
+        def translate_block(self, *args, **kwargs):
+            raise AssertionError("preview translation should be disabled for this job")
+
+        def translate(self, cues, **kwargs):
+            kwargs["progress_cb"](1.0)
+            kwargs["cancel_check"]()
+            return [replace(cue, source_text=cue.text, text="你好", lines=[]) for cue in cues]
+
+    monkeypatch.setattr(pipeline, "transcribe_audio", fake_transcribe)
+    monkeypatch.setattr(pipeline, "LLMTranslator", FakeTranslator)
+    preview_settings = settings.model_copy(update={"preview_translation": True, "preview_translation_segments": 1})
+    result = pipeline.run_pipeline(
+        sample_video,
+        JobParams(target_lang="zh", source_lang="en", mux=False, preview_translation=False),
+        preview_settings,
+        tmp_path / "work-off",
+        tmp_path / "out-off",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    assert result.translated is True
+    assert "你好" in (tmp_path / "out-off" / "sample video.zh.srt").read_text(encoding="utf-8")
+
+
+def _install_fake_asr(monkeypatch, text="Hello world", language="en"):
+    def fake_transcribe(
+        settings_arg, model_name, audio_path, language_arg, duration, progress_cb, cancel_check,
+        checkpoint_path=None,
+    ):
+        cancel_check()
+        progress_cb(1.0, latest_text=text, latest_start=0.0, latest_end=1.0)
+        return Transcript(
+            language=language,
+            language_probability=0.99,
+            duration=duration,
+            segments=[
+                Segment(
+                    start=0.0,
+                    end=1.2,
+                    text=text,
+                    words=[Word(0.0, 0.6, text.split()[0]), Word(0.6, 1.2, " ".join(text.split()[1:]) or "x")],
+                )
+            ],
+        )
+
+    monkeypatch.setattr(pipeline, "transcribe_audio", fake_transcribe)
+
+
+class _FakeTranslator:
+    def __init__(self, settings_arg):
+        self.warnings = []
+        self.usage = {
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "cached_tokens": 0,
+            "requests": 1,
+        }
+
+    def translate(self, cues, **kwargs):
+        kwargs["progress_cb"](1.0)
+        kwargs["cancel_check"]()
+        return [replace(cue, source_text=cue.text, text="你好，世界", lines=[]) for cue in cues]
+
+
+@requires_ffmpeg
+def test_pipeline_replace_embeds_subtitle_and_atomically_replaces_original(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    _install_fake_asr(monkeypatch)
+    monkeypatch.setattr(pipeline, "LLMTranslator", _FakeTranslator)
+    nas_dir = tmp_path / "nas"
+    nas_dir.mkdir()
+    video = nas_dir / "replace me.mp4"
+    shutil.copyfile(sample_video, video)
+    original_info = probe_media(video)
+    settings.preview_translation = False
+    params = JobParams(
+        target_lang="zh",
+        source_lang="en",
+        output_mode="replace",
+        mux=True,
+    )
+    result = pipeline.run_pipeline(
+        video,
+        params,
+        settings,
+        tmp_path / "work-replace",
+        tmp_path / "out-replace",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    assert result.output_mode_actual == "replace"
+    assert video.is_file()
+    replaced_info = probe_media(video)
+    assert replaced_info.has_video and replaced_info.has_audio
+    assert replaced_info.subtitle_streams == original_info.subtitle_streams + 1
+    assert any("SubtitleDock" in track.title for track in replaced_info.subtitle_tracks)
+    assert result.result_size == video.stat().st_size
+    assert result.result_mtime_ns == video.stat().st_mtime_ns
+    assert not (nas_dir / "replace me.zh.srt").exists()
+    assert not list(nas_dir.glob(".*subtitledock-tmp-*"))
+    assert {artifact.kind for artifact in result.artifacts} == {"subtitle", "transcript"}
+    assert any("已内嵌字幕并替换原视频" in warning for warning in result.warnings)
+
+    # A forced re-run replaces the previous SubtitleDock track instead of stacking duplicates.
+    pipeline.run_pipeline(
+        video,
+        params,
+        settings,
+        tmp_path / "work-replace-2",
+        tmp_path / "out-replace-2",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    rerun_info = probe_media(video)
+    assert rerun_info.subtitle_streams == original_info.subtitle_streams + 1
+    assert not list(nas_dir.glob(".*subtitledock-tmp-*"))
+
+
+@requires_ffmpeg
+def test_pipeline_replace_falls_back_to_sidecar_for_unsupported_container(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    _install_fake_asr(monkeypatch)
+    nas_dir = tmp_path / "nas-avi"
+    nas_dir.mkdir()
+    video = nas_dir / "legacy.avi"
+    shutil.copyfile(sample_video, video)
+    before = video.read_bytes()
+    settings.preview_translation = False
+    result = pipeline.run_pipeline(
+        video,
+        JobParams(target_lang="en", source_lang="en", output_mode="replace", mux=True),
+        settings,
+        tmp_path / "work-avi",
+        tmp_path / "out-avi",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    assert result.output_mode_actual == "fallback_sidecar"
+    assert video.read_bytes() == before
+    sidecar = nas_dir / "legacy.en.srt"
+    assert sidecar.is_file()
+    assert any("回退为外挂 SRT" in warning for warning in result.warnings)
+    assert not list(nas_dir.glob(".*subtitledock-tmp-*"))
+
+
+@requires_ffmpeg
+def test_pipeline_replace_publish_failure_keeps_original_and_falls_back(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    _install_fake_asr(monkeypatch)
+    nas_dir = tmp_path / "nas-fail"
+    nas_dir.mkdir()
+    video = nas_dir / "keep me.mp4"
+    shutil.copyfile(sample_video, video)
+    before = video.read_bytes()
+    settings.preview_translation = False
+
+    def fail_publish(*args, **kwargs):
+        raise ReplaceFallback("模拟暂存校验失败")
+
+    monkeypatch.setattr(pipeline, "publish_replaced_video", fail_publish)
+    result = pipeline.run_pipeline(
+        video,
+        JobParams(target_lang="en", source_lang="en", output_mode="replace", mux=True),
+        settings,
+        tmp_path / "work-fail",
+        tmp_path / "out-fail",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    assert result.output_mode_actual == "fallback_sidecar"
+    assert video.read_bytes() == before
+    assert (nas_dir / "keep me.en.srt").is_file()
+    assert any("模拟暂存校验失败" in warning for warning in result.warnings)
+    assert not list(nas_dir.glob(".*subtitledock-tmp-*"))
+
+
+@requires_ffmpeg
+def test_pipeline_replace_works_for_mkv_and_keeps_existing_subtitle_tracks(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    _install_fake_asr(monkeypatch)
+    nas_dir = tmp_path / "nas-mkv"
+    nas_dir.mkdir()
+    video = nas_dir / "episode.mkv"
+    shutil.copyfile(sample_video, video)
+    original_info = probe_media(video)
+    settings.preview_translation = False
+    params = JobParams(target_lang="en", source_lang="en", output_mode="replace", mux=True)
+    result = pipeline.run_pipeline(
+        video,
+        params,
+        settings,
+        tmp_path / "work-mkv",
+        tmp_path / "out-mkv",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    assert result.output_mode_actual == "replace"
+    info = probe_media(video)
+    assert info.subtitle_streams == original_info.subtitle_streams + 1
+    assert any("SubtitleDock" in track.title for track in info.subtitle_tracks)
+    assert not (nas_dir / "episode.en.srt").exists()
+    assert not list(nas_dir.glob(".*subtitledock-tmp-*"))
+
+    # Forced re-run replaces the previous SubtitleDock subtitle track.
+    pipeline.run_pipeline(
+        video,
+        params,
+        settings,
+        tmp_path / "work-mkv-2",
+        tmp_path / "out-mkv-2",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    assert probe_media(video).subtitle_streams == original_info.subtitle_streams + 1

@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SubtitleDock · 视频字幕生成</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="nas-checking">
+  <div class="page">
+    <header class="hero">
+      <div>
+        <h1>SubtitleDock <span>视频字幕生成</span></h1>
+        <p class="subtitle">Whisper 语音识别 · 云端 LLM 翻译 · MP4 软字幕</p>
+      </div>
+      <div class="badges" id="healthBadges" aria-label="运行状态"></div>
+    </header>
+
+    <div id="healthWarnings" class="banner-group"></div>
+
+    <main>
+      <section class="card" id="create">
+        <h2>新建任务</h2>
+        <form id="jobForm" autocomplete="off">
+          <div class="options-grid">
+            <label class="field">
+              <span>目标语言</span>
+              <select id="targetLang">
+                <option value="zh" selected>简体中文 (zh)</option>
+                <option value="en">English (en)</option>
+                <option value="ja">日本語 (ja)</option>
+                <option value="ko">한국어 (ko)</option>
+                <option value="es">Español (es)</option>
+                <option value="fr">Français (fr)</option>
+                <option value="de">Deutsch (de)</option>
+                <option value="ru">Русский (ru)</option>
+                <option value="pt">Português (pt)</option>
+                <option value="it">Italiano (it)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>源语言</span>
+              <select id="sourceLang">
+                <option value="auto" selected>自动检测（先 VAD 找语音）</option>
+                <option value="zh">简体中文 (zh)</option>
+                <option value="en">English (en)</option>
+                <option value="ja">日本語 (ja)</option>
+                <option value="ko">한국어 (ko)</option>
+                <option value="es">Español (es)</option>
+                <option value="fr">Français (fr)</option>
+                <option value="de">Deutsch (de)</option>
+                <option value="ru">Русский (ru)</option>
+                <option value="pt">Português (pt)</option>
+                <option value="it">Italiano (it)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>识别模型</span>
+              <select id="modelSelect"></select>
+            </label>
+            <label class="field">
+              <span>输出方式</span>
+              <select id="outputMode">
+                <option value="sidecar" selected>仅字幕 SRT（写到视频同目录，不复制视频）</option>
+                <option value="mp4">软封装 MP4 + SRT（会生成新视频）</option>
+                <option value="replace">内嵌字幕并替换原视频（失败自动回退为外挂 SRT）</option>
+              </select>
+            </label>
+          </div>
+
+          <label class="vad-toggle">
+            <input type="checkbox" id="vadFilter">
+            <span>
+              <strong>跳过静音段（VAD）</strong>：识别更快，但背景音乐下的轻声对话可能被漏掉。
+              发现字幕缺句时请取消勾选后重试；当前默认关闭。
+            </span>
+          </label>
+          <label class="vad-toggle">
+            <input type="checkbox" id="bilingual">
+            <span>
+              <strong>双语字幕</strong>：每条字幕同时输出原文和译文（原文在上、译文在下，各最多 2 行，共最多 4 行）。
+              仅目标语言与源语言不同时生效。
+            </span>
+          </label>
+          <label class="vad-toggle">
+            <input type="checkbox" id="previewTranslation" checked>
+            <span>
+              <strong>识别中实时译文预览</strong>：识别每累计若干段就先调用 LLM 翻译草稿并显示在任务卡上；
+              识别结束后仍会全文正式翻译。关闭可减少翻译 Token 消耗和识别停顿。
+            </span>
+          </label>
+          <p class="hint" id="langHint"></p>
+          <p class="hint">
+            支持 zh / en / ja / ko / es / fr / de / ru / pt / it。源语言可固定为明确语种，避免开头音乐或无对白被误判；
+            目标语言与源语言相同时只生成原文 SRT、不调用翻译。日文等内容建议固定源语言为“日本語”；批量脚本可用
+            <code>--source ja --target zh</code>。所选参数会保存在浏览器中，下次打开自动沿用。
+          </p>
+
+          <details class="advanced-box" id="advancedAsr">
+            <summary>
+              <span class="advanced-summary-main">高级识别参数</span>
+              <span class="advanced-summary-sub">一般无需修改 · 留空即使用服务端默认值</span>
+            </summary>
+            <div class="advanced-body">
+              <p class="advanced-intro">
+                以下为 Whisper 的专业调校项，只影响之后新建的任务。常见方向：反复出现幻觉或循环文本时，
+                可略降“静音跳过阈值”并把“禁止重复 n-gram”设为 3–5；识别漏句时不要随意调高静音跳过阈值。
+                不确定时保持留空即可，占位符会显示当前服务端默认值。
+              </p>
+
+              <section class="tune-group">
+                <h4>反幻觉与重复控制</h4>
+                <div class="tune-grid">
+                  <label class="tune-field">
+                    <span class="tune-head">
+                      <span class="tune-label">静音跳过阈值</span>
+                      <code class="tune-key">no_speech_threshold</code>
+                    </span>
+                    <input type="number" data-asr-key="no_speech_threshold" min="0" max="1" step="0.05" inputmode="decimal">
+                    <small>越低越积极跳过疑似静音，可减少幻觉，但可能漏掉轻声对话。</small>
+                  </label>
+                  <label class="tune-field">
+                    <span class="tune-head">
+                      <span class="tune-label">低置信回退阈值</span>
+                      <code class="tune-key">log_prob_threshold</code>
+                    </span>
+                    <input type="number" data-asr-key="log_prob_threshold" min="-10" max="0" step="0.1" inputmode="decimal">
+                    <small>越严格（如 -1.2）越容易回退重试，可减少低质量乱码。</small>
+                  </label>
+                  <label class="tune-field">
+                    <span class="tune-head">
+                      <span class="tune-label">幻觉静音阈值</span>
+                      <code class="tune-key">hallucination_silence_threshold</code>
+                    </span>
+                    <input type="number" data-asr-key="hallucination_silence_threshold" min="0" max="60" step="0.5" inputmode="decimal">
+                    <small>单位秒；0 表示关闭。配合词级时间戳跳过疑似幻觉的静音段。</small>
+                  </label>
+                  <label class="tune-field">
+                    <span class="tune-head">
+                      <span class="tune-label">重复惩罚</span>
+                      <code class="tune-key">repetition_penalty</code>
+                    </span>
+                    <input type="number" data-asr-key="repetition_penalty" min="0.5" max="2.5" step="0.05" inputmode="decimal">
+                    <small>1.0 为默认；1.1–1.2 可抑制重复输出。</small>
+                  </label>
+                  <label class="tune-field">
+                    <span class="tune-head">
+                      <span class="tune-label">禁止重复 n-gram</span>
+                      <code class="tune-key">no_repeat_ngram_size</code>
+                    </span>
+                    <input type="number" data-asr-key="no_repeat_ngram_size" min="0" max="10" step="1" inputmode="numeric">
+                    <small>0 表示关闭；3–5 可显著抑制循环式幻觉。</small>
+                  </label>
+                </div>
+              </section>
+
+              <section class="tune-group">
+                <h4>VAD 语音检测</h4>
+                <p class="tune-group-hint">仅在使用 Silero VAD 时生效（任务勾选“跳过静音段”或启用自动语种检测的 VAD）。</p>
+                <div class="tune-grid">
+                  <label class="tune-field">
+                    <span class="tune-head">
+                      <span class="tune-label">VAD 语音阈值</span>
+                      <code class="tune-key">vad_threshold</code>
+                    </span>
+                    <input type="number" data-asr-key="vad_threshold" min="0.05" max="0.95" step="0.05" inputmode="decimal">
+                    <small>越高判定越保守，只保留更明确的人声。</small>
+                  </label>
+                  <label class="tune-field">
+                    <span class="tune-head">
+                      <span class="tune-label">VAD 最短静音</span>
+                      <code class="tune-key">vad_min_silence_ms</code>
+                    </span>
+                    <input type="number" data-asr-key="vad_min_silence_ms" min="100" max="10000" step="100" inputmode="numeric">
+                    <small>单位毫秒；静音多久切分一段，500–1000 可保留更短对白间隙。</small>
+                  </label>
+                  <label class="tune-field">
+                    <span class="tune-head">
+                      <span class="tune-label">VAD 语音缓冲</span>
+                      <code class="tune-key">vad_speech_pad_ms</code>
+                    </span>
+                    <input type="number" data-asr-key="vad_speech_pad_ms" min="0" max="2000" step="50" inputmode="numeric">
+                    <small>单位毫秒；语音前后保留的缓冲，适当加大可避免吞字。</small>
+                  </label>
+                </div>
+              </section>
+
+              <section class="tune-group">
+                <h4>语种检测与提示词</h4>
+                <div class="tune-grid">
+                  <label class="tune-field">
+                    <span class="tune-head">
+                      <span class="tune-label">语种检测语音段数</span>
+                      <code class="tune-key">language_detection_segments</code>
+                    </span>
+                    <input type="number" data-asr-key="language_detection_segments" min="1" max="10" step="1" inputmode="numeric">
+                    <small>自动检测语种时用开头几段语音投票，3–5 更稳定。</small>
+                  </label>
+                  <label class="tune-field tune-field-wide">
+                    <span class="tune-head">
+                      <span class="tune-label">提示词 / 热词</span>
+                      <code class="tune-key">initial_prompt</code>
+                    </span>
+                    <textarea data-asr-key="initial_prompt" rows="2" maxlength="1000" placeholder="留空使用服务端默认；可写人名、术语或期望的标点风格，避免粘贴过长文本"></textarea>
+                    <small>按任务生效，保存在浏览器本地；长篇提示词反而可能诱发幻觉，建议保持简短。</small>
+                  </label>
+                </div>
+              </section>
+
+              <div class="advanced-actions">
+                <button type="button" class="ghost" id="asrResetBtn">恢复服务端默认</button>
+              </div>
+            </div>
+          </details>
+
+          <details class="glossary-box">
+            <summary>术语表（可选）</summary>
+            <textarea id="glossary" rows="4" placeholder="每行一条，例如：&#10;Frieren=Frieren&#10;魔法使=魔法师"></textarea>
+            <p class="hint">术语表会和字幕一起发给翻译模型，用于统一人名、地名和专有名词。</p>
+          </details>
+
+          <div class="upload-row">
+            <input type="file" id="fileInput" multiple accept="video/*,.mkv,.ts,.flv,.wmv,.m4v,.avi,.mp4,.mov,.webm">
+            <button type="submit" class="primary" id="uploadBtn">上传并开始</button>
+          </div>
+          <div class="upload-progress hidden" id="uploadProgressWrap">
+            <div class="progress-bar"><div class="progress-fill" id="uploadProgressBar"></div></div>
+            <span class="muted" id="uploadProgressText"></span>
+          </div>
+          <p class="hint">
+            大视频请优先使用下方“本地视频文件夹（免上传）”，不要用浏览器上传。
+            “仅字幕”模式会把 SRT 写回视频所在目录，不生成新视频；“软封装 MP4”会完整复制或重编码视频，
+            耗时和磁盘占用都明显更高；“内嵌并替换原视频”会保留原画质与音轨，只新增字幕轨后原子替换原文件，
+            不支持内嵌的格式（如 AVI/WMV/FLV/WebM）或校验失败时会自动回退为外挂 SRT，原视频不会被改动。
+            首次使用某个模型时会自动下载权重，之后复用模型缓存。
+          </p>
+        </form>
+      </section>
+
+      <section class="card" id="inboxCard">
+        <div class="section-head">
+          <h2>本地视频文件夹（免上传）</h2>
+          <div class="section-actions">
+            <button type="button" class="ghost" id="inboxRefresh">刷新</button>
+            <button type="button" class="primary compact" id="batchBtn">批量处理全部</button>
+          </div>
+        </div>
+        <p class="hint">
+          在 <code>.env</code> 中用 <code>INBOX_HOST_PATH</code> 指向主机上的视频目录
+          （默认是项目下的 <code>./inbox</code>，Windows 示例 <code>D:/Videos</code>），
+          重新运行 <code>scripts\start.cmd</code> 后这里会直接列出文件。
+          处理时不会上传或复制原视频；“仅字幕”和回退模式会把 SRT 放在原视频同目录，
+          “内嵌并替换原视频”成功后不会留下 SRT 文件。
+          “批量处理全部”会递归扫描该文件夹下的子目录，并提交所有视频。
+        </p>
+        <label class="vad-toggle">
+          <input type="checkbox" id="skipProcessed" checked>
+          <span>
+            <strong>跳过已处理</strong>：批量提交时自动跳过已成功处理且原视频未变化的视频（参数或语言变化时会重新处理）；
+            取消勾选则忽略历史记录，强制全部重新处理。
+          </span>
+        </label>
+        <div id="inboxList" class="row-list"></div>
+      </section>
+
+      <section class="card" id="jobsCard">
+        <div class="section-head">
+          <h2>任务</h2>
+          <div class="section-actions">
+            <span class="muted" id="jobsSummary"></span>
+            <span class="muted" id="jobsUpdated"></span>
+            <button type="button" class="ghost" id="clearFailedBtn" title="删除全部失败任务的记录与临时输出">清空失败</button>
+            <button type="button" class="danger compact" id="stopAllBtn" title="停止所有排队中和运行中的任务">全部停止</button>
+          </div>
+        </div>
+        <div id="jobList" class="job-list"></div>
+      </section>
+    </main>
+
+    <footer>
+      本地运行 · 视频由你的机器处理 · 只有字幕文本会发送给翻译服务（原文也会保存在本地 transcript JSON 中）
+    </footer>
+  </div>
+
+  <div id="confirmOverlay" class="confirm-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <div class="confirm-box">
+      <h3 id="confirmTitle"></h3>
+      <p class="confirm-message" id="confirmMessage"></p>
+      <div class="confirm-actions">
+        <button type="button" class="ghost" id="confirmCancel">取消</button>
+        <button type="button" class="primary" id="confirmOk">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="previewWindow" class="preview-window hidden" role="dialog" aria-label="字幕预览">
+    <div class="preview-head" id="previewHead" title="按住拖动窗口">
+      <div class="preview-titles">
+        <span class="preview-title" id="previewTitle"></span>
+        <span class="preview-sub" id="previewSub"></span>
+      </div>
+      <div class="preview-actions">
+        <button type="button" class="ghost" id="previewCopy">复制</button>
+        <a id="previewDownload" class="download-link" href="#" download>下载</a>
+        <button type="button" class="ghost preview-close" id="previewClose" aria-label="关闭预览" title="关闭（Esc）">×</button>
+      </div>
+    </div>
+    <pre id="previewBody" class="preview-body" tabindex="0"></pre>
+  </div>
+
+  <div id="nasLogin" class="nas-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="nasLoginTitle">
+    <form class="nas-card" id="nasLoginForm" autocomplete="off">
+      <div class="nas-head">
+        <span class="nas-badge">SubtitleDock</span>
+        <h2 id="nasLoginTitle">登录 NAS</h2>
+        <p class="nas-desc">
+          Docker 已启动，但 <code>/inbox</code> 尚未挂载到 Samba 共享。
+          请输入 NAS 账号完成挂载后进入任务页面。
+        </p>
+      </div>
+      <p class="nas-path">挂载路径：<code id="nasUnc"></code></p>
+      <label class="nas-field">
+        <span>用户名</span>
+        <input id="nasUsername" name="username" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      </label>
+      <label class="nas-field">
+        <span>密码</span>
+        <input id="nasPassword" name="password" type="password" autocomplete="off" required>
+      </label>
+      <details class="nas-advanced">
+        <summary>高级选项（域 / SMB 版本）</summary>
+        <div class="nas-advanced-body">
+          <label class="nas-field">
+            <span>域（可选）</span>
+            <input id="nasDomain" name="domain" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+          </label>
+          <label class="nas-field">
+            <span>SMB 版本</span>
+            <input id="nasVers" name="vers" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="3.0">
+          </label>
+        </div>
+      </details>
+      <p class="nas-error hidden" id="nasLoginError" role="alert"></p>
+      <button type="submit" class="primary nas-submit" id="nasLoginBtn">挂载 NAS 并进入</button>
+      <p class="nas-privacy">
+        用户名和密码仅用于本次在容器内挂载共享，不会写入数据库、Docker 配置或宿主机文件；容器重启后需重新输入。
+      </p>
+    </form>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

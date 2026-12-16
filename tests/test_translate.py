@@ -1,0 +1,437 @@
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from subtitledock.translate import LLMTranslator, ResponseFormatError, TranslationError, parse_translation_payload
+from subtitledock.types import Cue
+
+
+def _content(payload: dict, usage: dict | None = None) -> httpx.Response:
+    body: dict = {
+        "choices": [
+            {"message": {"content": json.dumps(payload, ensure_ascii=False)}}
+        ]
+    }
+    if usage is not None:
+        body["usage"] = usage
+    return httpx.Response(200, json=body)
+
+
+def _user_text(request: httpx.Request) -> str:
+    body = json.loads(request.content)
+    for message in reversed(body["messages"]):
+        if message.get("role") == "user" and "Subtitles to translate (JSON" in message.get("content", ""):
+            return message["content"]
+    return "\n".join(message.get("content", "") for message in body["messages"])
+
+
+def _subtitle_texts(text: str) -> list[str]:
+    marker = "Subtitles to translate (JSON array, one string per item):"
+    return json.loads(text[text.rfind(marker) + len(marker) :].strip())
+
+
+def test_parse_translation_payload_accepts_object_fence_and_array():
+    assert parse_translation_payload(
+        '{"translations":["你好","世界"]}',
+        2,
+    ) == ["你好", "世界"]
+    fenced = '```json\n{"translations": ["Hello"]}\n```'
+    assert parse_translation_payload(fenced, 1) == ["Hello"]
+    assert parse_translation_payload('["Hi"]', 1) == ["Hi"]
+
+
+def test_parse_translation_payload_rejects_wrong_count_and_empty():
+    with pytest.raises(ResponseFormatError):
+        parse_translation_payload('{"translations":["a"]}', 2)
+    with pytest.raises(ResponseFormatError):
+        parse_translation_payload('{"translations":["a", 2]}', 2)
+    with pytest.raises(ResponseFormatError):
+        parse_translation_payload('{"translations":[""]}', 1)
+    with pytest.raises(ResponseFormatError):
+        parse_translation_payload("not json", 1)
+
+
+def test_translate_batches_and_preserves_cues(settings):
+    settings = settings.model_copy(
+        update={
+            "llm_batch_cues": 2,
+            "llm_batch_chars": 1000,
+            "llm_fit_overlong": False,
+            "llm_json_mode": False,
+            "llm_max_retries": 2,
+        }
+    )
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        user_text = _user_text(request)
+        items = _subtitle_texts(user_text)
+        calls.append(user_text)
+        assert request.headers["authorization"] == "Bearer test-key"
+        return _content({"translations": ["T" + text for text in items]})
+
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    cues = [Cue(float(i), float(i) + 0.9, f"line {i}") for i in range(1, 6)]
+    progress: list[float] = []
+    live_events: list[tuple[str, str, float, float, float]] = []
+    result = translator.translate(
+        cues,
+        source_lang="en",
+        target_lang="zh",
+        glossary="",
+        max_chars=40,
+        progress_cb=progress.append,
+        cancel_check=lambda: None,
+        live_cb=lambda source, translation, fraction, start, end: live_events.append(
+            (source, translation, fraction, start, end)
+        ),
+    )
+
+    assert len(calls) == 3  # 2 + 2 + 1 cues
+    assert [cue.text for cue in result] == [f"Tline {i}" for i in range(1, 6)]
+    assert [cue.source_text for cue in result] == [f"line {i}" for i in range(1, 6)]
+    assert [cue.start for cue in result] == [float(i) for i in range(1, 6)]
+    assert progress[-1] == 1.0
+    assert live_events[-1] == ("line 5", "Tline 5", 1.0, 5.0, 5.9)
+    # A later batch should include a translation from the previous batch as context.
+    assert "Tline 2" in calls[1]
+
+
+def test_translate_retries_invalid_json(settings):
+    settings = settings.model_copy(
+        update={"llm_fit_overlong": False, "llm_json_mode": False, "llm_max_retries": 2}
+    )
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": "not json"}}]}
+            )
+        body = json.loads(request.content)
+        assert any("previous response was invalid" in m.get("content", "") for m in body["messages"])
+        return _content({"translations": ["好"]})
+
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    result = translator.translate(
+        [Cue(0.0, 1.0, "Good")],
+        source_lang="en",
+        target_lang="zh",
+        glossary="",
+        max_chars=20,
+        progress_cb=lambda _: None,
+        cancel_check=lambda: None,
+    )
+    assert calls == 2
+    assert result[0].text == "好"
+
+
+def test_translate_retries_http_5xx_then_succeeds(settings):
+    settings = settings.model_copy(
+        update={"llm_fit_overlong": False, "llm_json_mode": False, "llm_max_retries": 3}
+    )
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(500, json={"error": {"message": "temporary"}})
+        return _content({"translations": ["好"]})
+
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    result = translator.translate(
+        [Cue(0.0, 1.0, "Good")],
+        source_lang="en",
+        target_lang="zh",
+        glossary="",
+        max_chars=20,
+        progress_cb=lambda _: None,
+        cancel_check=lambda: None,
+    )
+    assert calls == 2
+    assert result[0].text == "好"
+
+
+def test_translate_auth_failure_is_not_retried(settings):
+    settings = settings.model_copy(
+        update={"llm_fit_overlong": False, "llm_json_mode": False, "llm_max_retries": 3}
+    )
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(401, json={"error": {"message": "bad key"}})
+
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    with pytest.raises(TranslationError, match="鉴权失败"):
+        translator.translate(
+            [Cue(0.0, 1.0, "Good")],
+            source_lang="en",
+            target_lang="zh",
+            glossary="",
+            max_chars=20,
+            progress_cb=lambda _: None,
+            cancel_check=lambda: None,
+        )
+    assert calls == 1
+
+
+def test_translate_json_mode_falls_back_on_400(settings):
+    settings = settings.model_copy(
+        update={"llm_fit_overlong": False, "llm_json_mode": True, "llm_max_retries": 3}
+    )
+    seen_json_mode: list[bool] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_json_mode.append("response_format" in body)
+        if "response_format" in body:
+            return httpx.Response(400, json={"error": {"message": "response_format unsupported"}})
+        return _content({"translations": ["好"]})
+
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    result = translator.translate(
+        [Cue(0.0, 1.0, "Good")],
+        source_lang="en",
+        target_lang="zh",
+        glossary="",
+        max_chars=20,
+        progress_cb=lambda _: None,
+        cancel_check=lambda: None,
+    )
+    assert seen_json_mode == [True, False]
+    assert result[0].text == "好"
+
+
+def test_shorten_pass_shortens_overlong_translation(settings):
+    settings = settings.model_copy(
+        update={"llm_fit_overlong": True, "llm_json_mode": False, "llm_max_retries": 2}
+    )
+    phases: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        user_text = "\n".join(
+            m.get("content", "") for m in body["messages"] if m.get("role") == "user"
+        )
+        if "Translations to shorten (JSON array, one string per item):" in user_text:
+            phases.append("shorten")
+            marker = "Translations to shorten (JSON array, one string per item):"
+            payload = json.loads(user_text[user_text.rfind(marker) + len(marker) :].strip())
+            assert payload == ["This is too long"]
+            return _content({"translations": ["短"]})
+        phases.append("translate")
+        return _content({"translations": ["This is too long"]})
+
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    result = translator.translate(
+        [Cue(0.0, 1.0, "长句")],
+        source_lang="zh",
+        target_lang="en",
+        glossary="",
+        max_chars=5,
+        progress_cb=lambda _: None,
+        cancel_check=lambda: None,
+    )
+    assert phases == ["translate", "shorten"]
+    assert result[0].text == "短"
+
+
+def test_translate_accumulates_token_usage(settings):
+    settings = settings.model_copy(
+        update={
+            "llm_batch_cues": 2,
+            "llm_batch_chars": 1000,
+            "llm_fit_overlong": False,
+            "llm_json_mode": False,
+            "llm_max_retries": 2,
+        }
+    )
+    usages = [
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "total_tokens": 120,
+            "prompt_cache_hit_tokens": 60,
+        },
+        {
+            "prompt_tokens": 80,
+            "completion_tokens": 20,
+            "total_tokens": 100,
+            "prompt_tokens_details": {"cached_tokens": 10},
+        },
+    ]
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        items = _subtitle_texts(_user_text(request))
+        response = _content(
+            {"translations": ["T" + text for text in items]},
+            usage=usages[min(calls, len(usages) - 1)],
+        )
+        calls += 1
+        return response
+
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    translator.translate(
+        [Cue(float(i), float(i) + 0.9, f"line {i}") for i in range(1, 4)],
+        source_lang="en",
+        target_lang="zh",
+        glossary="",
+        max_chars=40,
+        progress_cb=lambda _: None,
+        cancel_check=lambda: None,
+    )
+
+    assert calls == 2
+    assert translator.usage == {
+        "prompt_tokens": 180,
+        "completion_tokens": 40,
+        "total_tokens": 220,
+        "cached_tokens": 70,
+        "requests": 2,
+    }
+
+
+def test_translate_resumes_from_checkpoint(settings, tmp_path):
+    settings = settings.model_copy(
+        update={
+            "llm_batch_cues": 2,
+            "llm_batch_chars": 1000,
+            "llm_fit_overlong": False,
+            "llm_json_mode": False,
+            "llm_max_retries": 2,
+        }
+    )
+    cues = [Cue(float(i), float(i) + 0.9, f"line {i}") for i in range(1, 6)]
+    checkpoint = tmp_path / "translate_checkpoint.json"
+    calls: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        items = _subtitle_texts(_user_text(request))
+        calls.append(list(items))
+        return _content(
+            {"translations": ["T" + text for text in items]},
+            usage={
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+                "prompt_cache_hit_tokens": 4,
+            },
+        )
+
+    class StopAfterFirstBatch(Exception):
+        pass
+
+    def stop_after_first(fraction: float) -> None:
+        if fraction >= 0.35:
+            raise StopAfterFirstBatch()
+
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    with pytest.raises(StopAfterFirstBatch):
+        translator.translate(
+            cues,
+            source_lang="en",
+            target_lang="zh",
+            glossary="",
+            max_chars=40,
+            progress_cb=stop_after_first,
+            cancel_check=lambda: None,
+            checkpoint_path=checkpoint,
+        )
+    assert calls == [["line 1", "line 2"]]
+    assert checkpoint.is_file()
+    assert translator.usage == {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+        "cached_tokens": 4,
+        "requests": 1,
+    }
+
+    resumed_calls_before = len(calls)
+    resumed = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    result = resumed.translate(
+        cues,
+        source_lang="en",
+        target_lang="zh",
+        glossary="",
+        max_chars=40,
+        progress_cb=lambda _: None,
+        cancel_check=lambda: None,
+        checkpoint_path=checkpoint,
+    )
+    assert calls[resumed_calls_before:] == [["line 3", "line 4"], ["line 5"]]
+    assert [cue.text for cue in result] == [f"Tline {i}" for i in range(1, 6)]
+    assert resumed.usage == {
+        "prompt_tokens": 30,
+        "completion_tokens": 15,
+        "total_tokens": 45,
+        "cached_tokens": 12,
+        "requests": 3,
+    }
+
+
+def test_translate_disables_thinking_by_default_and_falls_back_on_400(settings):
+    settings = settings.model_copy(
+        update={"llm_fit_overlong": False, "llm_json_mode": False, "llm_max_retries": 3}
+    )
+    seen: list[bool] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body.get("thinking") == {"type": "disabled"})
+        if "thinking" in body:
+            return httpx.Response(400, json={"error": {"message": "unknown field thinking"}})
+        return _content({"translations": ["好"]})
+
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    result = translator.translate(
+        [Cue(0.0, 1.0, "Good")],
+        source_lang="en",
+        target_lang="zh",
+        glossary="",
+        max_chars=20,
+        progress_cb=lambda _: None,
+        cancel_check=lambda: None,
+    )
+    assert seen == [True, False]
+    assert result[0].text == "好"
+    assert result[0].source_text == "Good"
+
+
+def test_translate_can_enable_thinking(settings):
+    settings = settings.model_copy(
+        update={
+            "llm_fit_overlong": False,
+            "llm_json_mode": False,
+            "llm_max_retries": 2,
+            "llm_thinking": True,
+        }
+    )
+    seen: list[bool] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append("thinking" in body)
+        return _content({"translations": ["好"]})
+
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    translator.translate(
+        [Cue(0.0, 1.0, "Good")],
+        source_lang="en",
+        target_lang="zh",
+        glossary="",
+        max_chars=20,
+        progress_cb=lambda _: None,
+        cancel_check=lambda: None,
+    )
+    assert seen == [False]

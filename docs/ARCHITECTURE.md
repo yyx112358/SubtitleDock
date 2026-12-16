@@ -1,0 +1,100 @@
+# 架构与实现说明
+
+## 1. 总览
+
+SubtitleDock 是单进程、单容器服务：FastAPI 提供 API 和静态前端；`JobManager` 维护进程内 `queue.Queue` 和若干 worker 线程；所有任务状态写入 SQLite `data/jobs.sqlite3`。没有 Redis、Celery 或前端构建链。
+
+```text
+浏览器 / CLI / HTTP API
+        │
+        ▼
+FastAPI ── JobStore (SQLite, WAL)
+        │
+        ▼
+JobManager worker 池（MAX_CONCURRENT_JOBS，默认 4）
+        │
+        ▼
+run_pipeline：
+  探测 → 提取 16k WAV → faster-whisper → 切分 cue → LLM 翻译 → SRT → 输出模式
+```
+
+## 2. 任务生命周期与并发
+
+- `jobs` 表保存状态、阶段、进度、参数、错误/警告、产物、最新原文/译文、Token、时间戳、来源指纹与替换结果指纹。
+- 服务启动时把上次残留的 `running` 任务改回 `queued`（`requeue_interrupted`），保留 `data/work/<job>/` 检查点。
+- 四个重阶段分别有全局 `threading.Lock`：`extracting`、`transcribing`、`translating`、`muxing`。同一阶段同时只执行一个任务；等待时任务卡显示 `waiting_for`。不同阶段可重叠执行。
+- GPU 推理另有全局 `_inference_slot` 信号量串行执行。
+- 协作式取消：每个任务有 `threading.Event`；ASR 每段、翻译每批、解码/复制/封装循环中都会检查并在安全点退出；取消时清理临时文件和上传副本。
+
+## 3. 断点续跑
+
+- ASR：逐段追加 `work/<job>/asr_checkpoint.jsonl`；重启后从最后一段结束前约 0.2 秒切音频续跑并去重。
+- 识别完成后写 `transcript.json` 缓存；重启在切分/翻译/封装阶段直接复用。
+- 翻译：每批保存 `translate_checkpoint.json`，指纹由源/目标语言、术语表、字数上限和全部字幕条起止/文本计算；指纹一致时跳过已译批次，并恢复累计 Token。
+- 任务结束（完成/失败/取消）后清理 `work/<job>`；`output/<job>` 保留。
+
+## 4. 翻译
+
+- OpenAI 兼容 `chat/completions`；每批最多 `LLM_BATCH_CUES` 条 / `LLM_BATCH_CHARS` 字符。
+- 正式翻译输入是字幕字符串 JSON 数组，要求返回 `{"translations": ["..."]}`；解析器校验数量、顺序与非空，失败带纠正提示重试。
+- 超长译文有第二轮缩短 pass（`LLM_FIT_OVERLONG`）。
+- 默认 `LLM_THINKING=false` 发送 `thinking: {"type": "disabled"}`；服务端返回 400 时按错误信息去掉 `thinking` 或 `response_format` 重试。
+- 识别中预览翻译使用纯文本块输入/输出，不要求逐条 JSON/id；按批更新并累计 Token，不改变最终译文。
+
+## 5. 字幕切分与输出
+
+- `subtitles.py` 根据词级时间戳与 `SubtitleConfig`（行长、行数、时长、标点/停顿、CPS）生成 cue。
+- `sidecar`：SRT 写入输出目录并同时写到原视频同目录。
+- `mp4`：FFmpeg 生成 `mov_text` 软字幕新 MP4，按需回退重编码音频/视频。
+- `replace`：仅支持 `MP4/MOV/M4V`（`mov_text`）和 `MKV`（`srt`）。
+
+### 替换原视频协议
+
+1. 在本地 `work/<job>/` 由 FFmpeg 进行流复制封装：`-map 0` 保留原视频全部流与章节，追加新字幕轨；若输入已有同语言且标题含 `SubtitleDock` 的旧轨则先排除，避免重复叠轨。
+2. 本地 `ffprobe` 校验视频流/音轨数量、时长容差、新增字幕轨数量。
+3. 检查原视频所在文件系统剩余空间（新文件大小 + 32MB 余量）。
+4. 将本地文件按 4MB 块顺序复制到原视频同目录的隐藏暂存文件 `.<原名>.subtitledock-tmp-<job>-<rand>`，计算源 SHA-256、`fsync`。
+5. 校验暂存文件大小、SHA-256、`ffprobe` 流信息。
+6. `os.replace(staging, original)` 同目录原子替换；恢复权限位（忽略失败）。
+7. 返回替换后的 `size` 与 `mtime_ns`，写入 `jobs.result_size/result_mtime_ns` 供批量跳过判断。
+8. 任意失败/取消都会在 `finally` 删除暂存与本地临时文件，原视频保持不变；`replace` 捕获异常后回退 `sidecar` SRT 并记录警告。只有 `JobCancelled` 继续向上传播。
+
+> 暂存文件不可避免：若直接覆盖原文件，断网/断电会损坏原视频。FFmpeg 的封装始终在本地完成，NAS 上只有一次顺序复制。
+
+## 6. 批量跳过已处理
+
+- `job_options_key(params)`：对目标/源语言、模型、输出模式、双语、术语表、VAD 与 ASR 参数做 SHA-256；预览开关不影响最终结果，不参与。
+- `JobManager.submit_or_skip()` 在状态锁内检查：
+  - 同路径、同参数且状态为 `queued`/`running` → 跳过（`active`）；
+  - 状态为 `done` 且结果仍有效 → 跳过（`done`）：
+    - `replace`：当前文件 size/mtime_ns 等于 `result_size/result_mtime_ns`；
+    - `sidecar`/`fallback_sidecar`：原文件指纹未变且同目录 SRT 存在非空；
+    - `mp4`/`output_only`：原文件指纹未变且对应产物存在非空。
+  - 失败、取消、产物缺失或文件变化不跳过。
+
+## 7. NAS 安全挂载
+
+- 配置 `NAS_UNC` 且处于 `auto`/`nas` 模式时，worker 在 `JobManager._nas_ready` 置位前不取任务；除 `/api/health`、`/api/nas/status`、`/api/nas/mount` 以及停止/删除任务接口外，API 返回 423。
+- 登录请求手动解析 JSON，避免校验错误回显密码；凭据写入 `/dev/shm` 下 0600 临时文件，执行 `mount -t cifs` 后立即删除。
+- 密码不进入 SQLite、`.env`、Docker 配置、环境变量或日志。
+- 容器重启/重建后需重新登录一次；前端收到 423 会切回登录页并暂停轮询。
+
+## 8. 前端
+
+- 原生 HTML/CSS/JS，无构建；`/` 与 `/static/*` 使用 `no-store` 防止更新后旧 JS 缓存。
+- 约 0.8 秒轮询 `/api/jobs`，按结构签名增量更新；真实时间显示每秒刷新。
+- 原文/译文歌词块各自维护时间轴与历史，10 秒无滚动自动回底。
+- ETA 使用每任务/阶段最近约 30 秒采样的最小二乘回归；识别阶段以已识别音频位置/总时长衡量。
+- SRT/transcript 支持可拖动缩放的悬浮预览窗；停止/删除使用页面内确认弹窗。
+
+## 9. 数据目录
+
+```text
+data/
+  jobs.sqlite3        SQLite 任务库（WAL）
+  uploads/            浏览器上传的临时副本（终态/取消时清理）
+  work/<job>/         抽取音频、检查点、替换模式本地临时文件（任务结束清理）
+  output/<job>/       生成的 SRT / MP4 / transcript JSON（保留）
+```
+
+`inbox/` 挂载为 `/inbox`，`models/` 缓存 Whisper 权重，原视频和 sidecar SRT 不会被删除。

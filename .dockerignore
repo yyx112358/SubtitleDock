@@ -1,0 +1,17 @@
+.git
+.gitignore
+.venv
+.tools
+.env
+.env.*
+data
+models
+inbox
+output
+tests
+docs
+scripts
+*.log
+**/__pycache__
+**/*.pyc
+.pytest_cache

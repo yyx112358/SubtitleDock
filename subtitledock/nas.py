@@ -1,0 +1,180 @@
+"""On-demand SMB/CIFS mount of the NAS inbox.
+
+The NAS username and password are submitted from the login page. They are
+written to a temporary file on tmpfs (``/dev/shm``) only for the duration of
+the ``mount`` call and removed immediately afterwards. Credentials are never
+written to the database, environment, logs or the host filesystem.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import secrets
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+
+from .config import Settings
+from .errors import SubtitleDockError
+
+logger = logging.getLogger(__name__)
+
+_UNC_RE = re.compile(r"^//[^/\s]+/[^/]+(?:/[^/]*)*$")
+_SMB_VERS_RE = re.compile(r"^\d+(?:\.\d+)*$")
+_CONTROL_CHARS = ("\n", "\r", "\x00")
+
+
+class NasError(SubtitleDockError):
+    """User-facing NAS mount failure (never contains the submitted password)."""
+
+
+def is_cifs_mounted(mountpoint: str | Path) -> bool:
+    """Return True when ``mountpoint`` is a cifs mount in this namespace."""
+    target = str(mountpoint)
+    try:
+        content = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in content.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == target and parts[2] == "cifs":
+            return True
+    return False
+
+
+def _validate_field(label: str, value: str, *, max_len: int, allow_empty: bool = False) -> str:
+    if not value and not allow_empty:
+        raise NasError(f"请输入{label}。")
+    if len(value) > max_len or any(char in value for char in _CONTROL_CHARS):
+        raise NasError(f"{label}格式无效。")
+    return value
+
+
+def friendly_mount_error(stderr: str) -> str:
+    """Translate mount.cifs stderr into a short, safe Chinese message."""
+    text = " ".join((stderr or "").split())
+    lowered = text.lower()
+    if "mount error(13)" in lowered or "permission denied" in lowered:
+        return "用户名或密码错误，或该账号没有访问该共享的权限。"
+    if "mount error(112)" in lowered or "host is down" in lowered:
+        return "无法连接 NAS 主机，请确认 NAS 已开机且地址正确。"
+    if "mount error(2)" in lowered or "no such file or directory" in lowered:
+        return "共享路径不存在，请检查 NAS_UNC 配置。"
+    if "mount error(22)" in lowered or "invalid argument" in lowered:
+        return "挂载参数被拒绝，请尝试调整 SMB 版本（如 2.1 / 3.0 / 3.1.1）。"
+    if "mount error(115)" in lowered or "timed out" in lowered:
+        return "连接 NAS 超时，请检查网络或尝试其他 SMB 版本。"
+    if "mount error(95)" in lowered or "operation not supported" in lowered:
+        return "NAS 不支持所选 SMB 版本，请尝试 2.1 或 3.0。"
+    detail = text[:300]
+    return f"挂载 NAS 失败：{detail}" if detail else "挂载 NAS 失败，请检查配置后重试。"
+
+
+class NasMounter:
+    """Mount the configured SMB share at the inbox directory on demand."""
+
+    def __init__(self, settings: Settings, cred_dir: Path | None = None):
+        self.settings = settings
+        self._mountpoint = Path(settings.inbox_dir)
+        if cred_dir is not None:
+            self._cred_dir = Path(cred_dir)
+        else:
+            # /dev/shm is tmpfs: credentials never touch disk. Fall back to the
+            # temp directory on hosts without /dev/shm (development/tests only).
+            shm = Path("/dev/shm")
+            self._cred_dir = shm if shm.is_dir() and os.access(shm, os.W_OK) else Path(tempfile.gettempdir())
+        self._lock = threading.Lock()
+
+    @property
+    def required(self) -> bool:
+        return self.settings.nas_required
+
+    @property
+    def unc(self) -> str:
+        return self.settings.nas_unc.strip()
+
+    @property
+    def vers(self) -> str:
+        return (self.settings.nas_vers or "3.0").strip()
+
+    def mounted(self) -> bool:
+        if not self.required:
+            return False
+        return is_cifs_mounted(self._mountpoint)
+
+    def mount(
+        self,
+        username: str,
+        password: str,
+        domain: str = "",
+        vers: str | None = None,
+    ) -> None:
+        if not self.required:
+            raise NasError("未配置 NAS_UNC，无需挂载。")
+        unc = self.unc
+        if not _UNC_RE.match(unc) or any(char in unc for char in _CONTROL_CHARS):
+            raise NasError("NAS_UNC 格式无效，应类似 //192.168.1.10/共享名/目录。")
+        username = _validate_field("用户名", (username or "").strip(), max_len=256)
+        # Passwords may legitimately contain spaces; never strip or log them.
+        password = _validate_field("密码", password or "", max_len=512)
+        domain = _validate_field("域", (domain or "").strip(), max_len=256, allow_empty=True)
+        smb_vers = (vers or self.vers or "3.0").strip()
+        if not _SMB_VERS_RE.match(smb_vers) or len(smb_vers) > 16:
+            raise NasError("SMB 版本格式无效，例如 3.0 或 2.1。")
+
+        with self._lock:
+            if self.mounted():
+                return
+            try:
+                self._mountpoint.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise NasError(f"无法创建挂载目录：{exc}") from exc
+            cred_path = self._write_credentials(username, password, domain)
+            try:
+                options = (
+                    f"credentials={cred_path},vers={smb_vers},iocharset=utf8,"
+                    "uid=0,gid=0,file_mode=0777,dir_mode=0777"
+                )
+                completed = subprocess.run(
+                    ["mount", "-t", "cifs", unc, str(self._mountpoint), "-o", options],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=45,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise NasError("挂载 NAS 超时，请检查网络或尝试其他 SMB 版本。") from exc
+            except FileNotFoundError as exc:
+                raise NasError("容器内缺少 mount/cifs-utils，无法挂载 NAS。") from exc
+            except OSError as exc:
+                raise NasError(f"执行挂载命令失败：{exc}") from exc
+            finally:
+                try:
+                    cred_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("cannot remove temporary NAS credentials file")
+            if completed.returncode != 0:
+                message = friendly_mount_error(completed.stderr)
+                logger.warning("NAS mount failed (vers=%s): %s", smb_vers, message)
+                raise NasError(message)
+            if not self.mounted():
+                raise NasError("挂载命令已执行，但未检测到 cifs 挂载。")
+            logger.info("NAS mounted at %s (vers=%s)", self._mountpoint, smb_vers)
+
+    def _write_credentials(self, username: str, password: str, domain: str) -> Path:
+        self._cred_dir.mkdir(parents=True, exist_ok=True)
+        path = self._cred_dir / f".subtitledock-nas-{secrets.token_hex(8)}"
+        lines = [f"username={username}", f"password={password}"]
+        if domain:
+            lines.append(f"domain={domain}")
+        payload = ("\n".join(lines) + "\n").encode("utf-8")
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        return path

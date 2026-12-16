@@ -1,0 +1,973 @@
+"""SQLite-backed job store and a single-threaded GPU worker."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import queue
+import shutil
+import sqlite3
+import threading
+import uuid
+from contextlib import closing
+from dataclasses import dataclass, field, asdict
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
+from typing import Callable
+
+from .config import Settings
+from .errors import JobActiveError, JobCancelled, SubtitleDockError
+from .files import safe_output_stem
+from .nas import is_cifs_mounted
+from .pipeline import run_pipeline
+from .schemas import (
+    TERMINAL_STATUSES,
+    JobParams,
+    JobStatus,
+    Stage,
+)
+from .types import Artifact, PipelineResult
+
+logger = logging.getLogger(__name__)
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def effective_output_mode(params: JobParams) -> str:
+    """Normalize the output mode for display and deduplication."""
+    if params.output_mode:
+        return params.output_mode
+    return "mp4" if params.mux else "sidecar"
+
+
+def job_options_key(params: JobParams) -> str:
+    """Stable digest of the options that determine a job's final result.
+
+    Preview translation is excluded because it never changes the final files.
+    """
+    payload = {
+        "target_lang": params.target_lang,
+        "source_lang": params.source_lang,
+        "model": (params.model or "").strip(),
+        "output_mode": effective_output_mode(params),
+        "bilingual": bool(params.bilingual),
+        "glossary": (params.glossary or "").strip(),
+        "vad_filter": params.vad_filter,
+        "asr": params.asr.model_dump(mode="json"),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+@dataclass
+class JobRecord:
+    id: str
+    status: JobStatus
+    stage: Stage
+    progress: float
+    input_name: str
+    input_path: str
+    params: JobParams
+    input_size: int | None = None
+    input_mtime_ns: int | None = None
+    options_key: str = ""
+    output_mode_actual: str | None = None
+    result_size: int | None = None
+    result_mtime_ns: int | None = None
+    error: str | None = None
+    warnings: list[str] = field(default_factory=list)
+    artifacts: list[Artifact] = field(default_factory=list)
+    detected_language: str | None = None
+    translated: bool | None = None
+    latest_source_text: str | None = None
+    latest_translation_text: str | None = None
+    latest_start: float | None = None
+    latest_end: float | None = None
+    latest_translation_start: float | None = None
+    latest_translation_end: float | None = None
+    duration: float | None = None
+    waiting_for: str | None = None
+    llm_prompt_tokens: int = 0
+    llm_completion_tokens: int = 0
+    llm_total_tokens: int = 0
+    llm_cached_tokens: int = 0
+    llm_requests: int = 0
+    stage_started_at: str | None = None
+    created_at: str = ""
+    updated_at: str = ""
+    started_at: str | None = None
+    finished_at: str | None = None
+
+
+class JobStore:
+    """Small SQLite repository. Each operation uses its own short connection."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._lock = threading.RLock()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
+        return conn
+
+    def initialize(self) -> None:
+        with self._lock:
+            with closing(self._connect()) as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS jobs (
+                        id TEXT PRIMARY KEY,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        stage TEXT NOT NULL,
+                        progress REAL NOT NULL DEFAULT 0,
+                        input_name TEXT NOT NULL,
+                        input_path TEXT NOT NULL,
+                        params_json TEXT NOT NULL,
+                        input_size INTEGER,
+                        input_mtime_ns INTEGER,
+                        options_key TEXT NOT NULL DEFAULT '',
+                        output_mode_actual TEXT,
+                        result_size INTEGER,
+                        result_mtime_ns INTEGER,
+                        error TEXT,
+                        warnings_json TEXT NOT NULL DEFAULT '[]',
+                        artifacts_json TEXT NOT NULL DEFAULT '[]',
+                        detected_language TEXT,
+                        translated INTEGER,
+                        latest_source_text TEXT,
+                        latest_translation_text TEXT,
+                        latest_start REAL,
+                        latest_end REAL,
+                        latest_translation_start REAL,
+                        latest_translation_end REAL,
+                        duration REAL,
+                        waiting_for TEXT,
+                        llm_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                        llm_completion_tokens INTEGER NOT NULL DEFAULT 0,
+                        llm_total_tokens INTEGER NOT NULL DEFAULT 0,
+                        llm_cached_tokens INTEGER NOT NULL DEFAULT 0,
+                        llm_requests INTEGER NOT NULL DEFAULT 0,
+                        stage_started_at TEXT,
+                        started_at TEXT,
+                        finished_at TEXT
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_jobs_dedupe "
+                    "ON jobs(input_path, options_key, status)"
+                )
+                conn.commit()
+
+    @staticmethod
+    def _row_to_record(row: sqlite3.Row) -> JobRecord:
+        artifacts: list[Artifact] = []
+        for item in json.loads(row["artifacts_json"] or "[]"):
+            artifacts.append(
+                Artifact(
+                    name=str(item.get("name", "")),
+                    kind=str(item.get("kind", "")),
+                    size=int(item.get("size", 0) or 0),
+                )
+            )
+        return JobRecord(
+            id=row["id"],
+            status=JobStatus(row["status"]),
+            stage=Stage(row["stage"]),
+            progress=float(row["progress"]),
+            input_name=row["input_name"],
+            input_path=row["input_path"],
+            params=JobParams.model_validate_json(row["params_json"]),
+            input_size=row["input_size"],
+            input_mtime_ns=row["input_mtime_ns"],
+            options_key=row["options_key"] or "",
+            output_mode_actual=row["output_mode_actual"],
+            result_size=row["result_size"],
+            result_mtime_ns=row["result_mtime_ns"],
+            error=row["error"],
+            warnings=list(json.loads(row["warnings_json"] or "[]")),
+            artifacts=artifacts,
+            detected_language=row["detected_language"],
+            translated=None if row["translated"] is None else bool(row["translated"]),
+            latest_source_text=row["latest_source_text"],
+            latest_translation_text=row["latest_translation_text"],
+            latest_start=row["latest_start"],
+            latest_end=row["latest_end"],
+            latest_translation_start=row["latest_translation_start"],
+            latest_translation_end=row["latest_translation_end"],
+            duration=row["duration"],
+            waiting_for=row["waiting_for"],
+            llm_prompt_tokens=int(row["llm_prompt_tokens"] or 0),
+            llm_completion_tokens=int(row["llm_completion_tokens"] or 0),
+            llm_total_tokens=int(row["llm_total_tokens"] or 0),
+            llm_cached_tokens=int(row["llm_cached_tokens"] or 0),
+            llm_requests=int(row["llm_requests"] or 0),
+            stage_started_at=row["stage_started_at"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+        )
+
+    def create(self, record: JobRecord) -> None:
+        with self._lock:
+            columns = [
+                "id",
+                "created_at",
+                "updated_at",
+                "status",
+                "stage",
+                "progress",
+                "input_name",
+                "input_path",
+                "params_json",
+                "input_size",
+                "input_mtime_ns",
+                "options_key",
+                "output_mode_actual",
+                "result_size",
+                "result_mtime_ns",
+                "error",
+                "warnings_json",
+                "artifacts_json",
+                "detected_language",
+                "translated",
+                "latest_source_text",
+                "latest_translation_text",
+                "latest_start",
+                "latest_end",
+                "latest_translation_start",
+                "latest_translation_end",
+                "duration",
+                "waiting_for",
+                "llm_prompt_tokens",
+                "llm_completion_tokens",
+                "llm_total_tokens",
+                "llm_cached_tokens",
+                "llm_requests",
+                "stage_started_at",
+                "started_at",
+                "finished_at",
+            ]
+            values = (
+                record.id,
+                record.created_at,
+                record.updated_at,
+                record.status.value,
+                record.stage.value,
+                record.progress,
+                record.input_name,
+                record.input_path,
+                record.params.model_dump_json(),
+                record.input_size,
+                record.input_mtime_ns,
+                record.options_key,
+                record.output_mode_actual,
+                record.result_size,
+                record.result_mtime_ns,
+                record.error,
+                json.dumps(record.warnings, ensure_ascii=False),
+                json.dumps(
+                    [asdict(artifact) for artifact in record.artifacts],
+                    ensure_ascii=False,
+                ),
+                record.detected_language,
+                None if record.translated is None else int(bool(record.translated)),
+                record.latest_source_text,
+                record.latest_translation_text,
+                record.latest_start,
+                record.latest_end,
+                record.latest_translation_start,
+                record.latest_translation_end,
+                record.duration,
+                record.waiting_for,
+                record.llm_prompt_tokens,
+                record.llm_completion_tokens,
+                record.llm_total_tokens,
+                record.llm_cached_tokens,
+                record.llm_requests,
+                record.stage_started_at,
+                record.started_at,
+                record.finished_at,
+            )
+            placeholders = ", ".join("?" for _ in columns)
+            with closing(self._connect()) as conn:
+                conn.execute(
+                    f"INSERT INTO jobs ({', '.join(columns)}) VALUES ({placeholders})",
+                    values,
+                )
+                conn.commit()
+
+    @staticmethod
+    def _encode_field(field_name: str, value: object) -> object:
+        if field_name in {"status", "stage"}:
+            return value.value if isinstance(value, Enum) else value
+        if field_name == "warnings":
+            return json.dumps(list(value or []), ensure_ascii=False)
+        if field_name == "artifacts":
+            return json.dumps(
+                [asdict(item) if isinstance(item, Artifact) else item for item in (value or [])],
+                ensure_ascii=False,
+            )
+        if field_name == "translated":
+            return None if value is None else int(bool(value))
+        return value
+
+    def update(self, job_id: str, **fields: object) -> None:
+        allowed = {
+            "status",
+            "stage",
+            "progress",
+            "input_name",
+            "input_path",
+            "error",
+            "warnings",
+            "artifacts",
+            "detected_language",
+            "translated",
+            "latest_source_text",
+            "latest_translation_text",
+            "latest_start",
+            "latest_end",
+            "latest_translation_start",
+            "latest_translation_end",
+            "duration",
+            "waiting_for",
+            "output_mode_actual",
+            "result_size",
+            "result_mtime_ns",
+            "llm_prompt_tokens",
+            "llm_completion_tokens",
+            "llm_total_tokens",
+            "llm_cached_tokens",
+            "llm_requests",
+            "stage_started_at",
+            "started_at",
+            "finished_at",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"cannot update job fields: {sorted(unknown)}")
+        column_names = {"warnings": "warnings_json", "artifacts": "artifacts_json"}
+        with self._lock:
+            fields["updated_at"] = utc_now_iso()
+            columns = ", ".join(
+                f"{column_names.get(name, name)} = ?" for name in fields
+            )
+            values = [self._encode_field(name, value) for name, value in fields.items()]
+            values.append(job_id)
+            with closing(self._connect()) as conn:
+                conn.execute(f"UPDATE jobs SET {columns} WHERE id = ?", values)
+                conn.commit()
+
+    def get(self, job_id: str) -> JobRecord | None:
+        with self._lock:
+            with closing(self._connect()) as conn:
+                row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return self._row_to_record(row) if row is not None else None
+
+    def by_input_path(self, input_path: str) -> list[JobRecord]:
+        with self._lock:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    "SELECT * FROM jobs WHERE input_path = ? ORDER BY rowid DESC",
+                    (input_path,),
+                ).fetchall()
+        return [self._row_to_record(row) for row in rows]
+
+    def list(self, limit: int = 100) -> list[JobRecord]:
+        with self._lock:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    "SELECT * FROM jobs ORDER BY rowid DESC LIMIT ?", (int(limit),)
+                ).fetchall()
+        return [self._row_to_record(row) for row in rows]
+
+    def queued_ids(self) -> list[str]:
+        with self._lock:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    "SELECT id FROM jobs WHERE status = ? ORDER BY rowid ASC",
+                    (JobStatus.QUEUED.value,),
+                ).fetchall()
+        return [row["id"] for row in rows]
+
+    def ids_by_status(self, *statuses: JobStatus | str) -> list[str]:
+        values = [
+            status.value if isinstance(status, Enum) else str(status) for status in statuses
+        ]
+        if not values:
+            return []
+        placeholders = ", ".join("?" for _ in values)
+        with self._lock:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    f"SELECT id FROM jobs WHERE status IN ({placeholders}) ORDER BY rowid ASC",
+                    values,
+                ).fetchall()
+        return [row["id"] for row in rows]
+
+    def delete(self, job_id: str) -> bool:
+        with self._lock:
+            with closing(self._connect()) as conn:
+                cursor = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+                conn.commit()
+        return cursor.rowcount > 0
+
+    def requeue_interrupted(self) -> int:
+        """Put jobs left running by a previous process back into the queue.
+
+        Their work directory (and any ASR/translation checkpoints) is kept, so
+        the pipeline resumes instead of failing the job or starting over.
+        """
+        with self._lock:
+            now = utc_now_iso()
+            with closing(self._connect()) as conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = ?, stage = ?, progress = 0, error = NULL,
+                        detected_language = NULL, translated = NULL,
+                        latest_source_text = NULL, latest_translation_text = NULL,
+                        latest_start = NULL, latest_end = NULL,
+                        latest_translation_start = NULL, latest_translation_end = NULL,
+                        waiting_for = NULL,
+                        stage_started_at = NULL, started_at = NULL,
+                        finished_at = NULL, updated_at = ?
+                    WHERE status = ?
+                    """,
+                    (
+                        JobStatus.QUEUED.value,
+                        Stage.QUEUED.value,
+                        now,
+                        JobStatus.RUNNING.value,
+                    ),
+                )
+                conn.commit()
+        return cursor.rowcount
+
+
+class JobManager:
+    """Queue jobs and process them one at a time in a background thread."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        store: JobStore | None = None,
+        runner: Callable | None = None,
+    ):
+        self.settings = settings
+        self.store = store or JobStore(settings.db_path)
+        self.runner = runner or run_pipeline
+        self._queue: queue.Queue[str] = queue.Queue()
+        self._events: dict[str, threading.Event] = {}
+        self._state_lock = threading.RLock()
+        self._stop = threading.Event()
+        self._nas_ready = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._started = False
+
+    # -- lifecycle ----------------------------------------------------------
+    def start(self) -> None:
+        with self._state_lock:
+            if self._started:
+                return
+            self.store.initialize()
+            interrupted = self.store.requeue_interrupted()
+            if interrupted:
+                logger.info("Requeued %d interrupted job(s) for resume", interrupted)
+            self._cleanup_orphan_uploads()
+            self._stop.clear()
+            self._nas_ready.clear()
+            # A configured NAS must be unlocked (or already mounted after an
+            # in-container process restart) before workers touch /inbox.
+            if not self.settings.nas_required or is_cifs_mounted(self.settings.inbox_dir):
+                self._nas_ready.set()
+            worker_count = max(1, int(self.settings.max_concurrent_jobs))
+            self._threads = [
+                threading.Thread(
+                    target=self._loop,
+                    name=f"subtitledock-worker-{index + 1}",
+                    daemon=True,
+                )
+                for index in range(worker_count)
+            ]
+            for thread in self._threads:
+                thread.start()
+            for job_id in self.store.queued_ids():
+                self._enqueue(job_id)
+            self._started = True
+            logger.info("Started %d job worker(s)", worker_count)
+
+    def shutdown(self) -> None:
+        with self._state_lock:
+            self._stop.set()
+            self._started = False
+            threads = list(self._threads)
+            self._threads = []
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=2.0)
+
+    def _enqueue(self, job_id: str) -> None:
+        with self._state_lock:
+            self._events.setdefault(job_id, threading.Event())
+            self._queue.put(job_id)
+
+    def mark_nas_ready(self) -> None:
+        """Allow workers to process jobs after the NAS share has been mounted."""
+        self._nas_ready.set()
+
+    @property
+    def nas_ready(self) -> bool:
+        return self._nas_ready.is_set()
+
+    # -- public API ---------------------------------------------------------
+    def _submit_locked(
+        self, params: JobParams, input_path: str | Path, input_name: str
+    ) -> JobRecord:
+        resolved = Path(input_path).resolve()
+        try:
+            stat = resolved.stat()
+            input_size: int | None = stat.st_size
+            input_mtime_ns: int | None = stat.st_mtime_ns
+        except OSError:
+            input_size = None
+            input_mtime_ns = None
+        now = utc_now_iso()
+        job_id = uuid.uuid4().hex[:12]
+        record = JobRecord(
+            id=job_id,
+            status=JobStatus.QUEUED,
+            stage=Stage.QUEUED,
+            progress=0.0,
+            input_name=input_name,
+            input_path=str(resolved),
+            params=params,
+            input_size=input_size,
+            input_mtime_ns=input_mtime_ns,
+            options_key=job_options_key(params),
+            created_at=now,
+            updated_at=now,
+        )
+        self.store.create(record)
+        self._events[job_id] = threading.Event()
+        self._queue.put(job_id)
+        logger.info(
+            "job %s queued: %s -> %s",
+            job_id,
+            input_name,
+            params.target_lang,
+        )
+        return record
+
+    def submit(self, params: JobParams, input_path: str | Path, input_name: str) -> JobRecord:
+        with self._state_lock:
+            return self._submit_locked(params, input_path, input_name)
+
+    def _processed_still_valid(self, record: JobRecord, stat: object) -> bool:
+        """Whether a finished job's output is still present for this source file."""
+        input_path = Path(record.input_path)
+        if not input_path.is_file():
+            return False
+        size = int(getattr(stat, "st_size"))
+        mtime_ns = int(getattr(stat, "st_mtime_ns"))
+        actual = record.output_mode_actual or effective_output_mode(record.params)
+        if actual == "replace":
+            if record.result_size is None or record.result_mtime_ns is None:
+                return False
+            return record.result_size == size and record.result_mtime_ns == mtime_ns
+        if record.input_size is None or record.input_mtime_ns is None:
+            return False
+        if record.input_size != size or record.input_mtime_ns != mtime_ns:
+            return False
+        stem = safe_output_stem(record.input_name)
+        if actual in {"sidecar", "fallback_sidecar"}:
+            sidecar = input_path.parent / f"{stem}.{record.params.target_lang}.srt"
+            try:
+                return sidecar.is_file() and sidecar.stat().st_size > 0
+            except OSError:
+                return False
+        for artifact in record.artifacts:
+            if actual == "mp4" and artifact.kind != "video":
+                continue
+            if actual == "output_only" and artifact.kind != "subtitle":
+                continue
+            path = self.settings.output_dir / record.id / artifact.name
+            try:
+                if path.is_file() and path.stat().st_size > 0:
+                    return True
+            except OSError:
+                continue
+        return False
+
+    def _skip_reason_locked(
+        self, input_path: str | Path, params: JobParams, stat: object
+    ) -> str | None:
+        resolved = str(Path(input_path).resolve())
+        key = job_options_key(params)
+        for record in self.store.by_input_path(resolved):
+            if record.options_key != key:
+                continue
+            if record.status in {JobStatus.QUEUED, JobStatus.RUNNING}:
+                return "active"
+            if record.status == JobStatus.DONE and self._processed_still_valid(record, stat):
+                return "done"
+        return None
+
+    def submit_or_skip(
+        self,
+        params: JobParams,
+        input_path: str | Path,
+        input_name: str,
+        *,
+        skip_processed: bool = True,
+    ) -> tuple[JobRecord | None, str | None]:
+        """Submit a job unless the same video/options is active or already done."""
+        with self._state_lock:
+            resolved = Path(input_path).resolve()
+            try:
+                stat = resolved.stat()
+            except OSError:
+                stat = None
+            if skip_processed and stat is not None:
+                reason = self._skip_reason_locked(resolved, params, stat)
+                if reason is not None:
+                    return None, reason
+            return self._submit_locked(params, resolved, input_name), None
+
+    def cancel(self, job_id: str) -> JobRecord | None:
+        upload_path: str | None = None
+        with self._state_lock:
+            record = self.store.get(job_id)
+            if record is None:
+                return None
+            if record.status in TERMINAL_STATUSES:
+                return record
+            event = self._events.get(job_id)
+            if event is None:
+                event = threading.Event()
+                self._events[job_id] = event
+            event.set()
+            if record.status == JobStatus.QUEUED:
+                self.store.update(
+                    job_id,
+                    status=JobStatus.CANCELED,
+                    stage=Stage.CANCELED,
+                    finished_at=utc_now_iso(),
+                )
+                upload_path = record.input_path
+            result = self.store.get(job_id)
+        if upload_path is not None:
+            self._remove_upload_copy(upload_path)
+        return result
+
+    def cancel_all(self) -> list[JobRecord]:
+        """Cancel every queued or running job, returning their final records."""
+        cancelled: list[JobRecord] = []
+        for job_id in self.store.ids_by_status(JobStatus.QUEUED, JobStatus.RUNNING):
+            record = self.cancel(job_id)
+            if record is not None:
+                cancelled.append(record)
+        return cancelled
+
+    def delete(self, job_id: str) -> JobRecord | None:
+        """Delete a finished job and its generated files. Active jobs must be stopped first."""
+        with self._state_lock:
+            record = self.store.get(job_id)
+            if record is None:
+                return None
+            if record.status not in TERMINAL_STATUSES:
+                raise JobActiveError("任务仍在排队或运行中，请先停止再删除。")
+            self.store.delete(job_id)
+            event = self._events.pop(job_id, None)
+            if event is not None:
+                event.set()
+        self._cleanup_files(record)
+        return record
+
+    def clear_failed(self) -> int:
+        """Delete all failed job records and their generated files."""
+        deleted = 0
+        for job_id in self.store.ids_by_status(JobStatus.FAILED):
+            try:
+                if self.delete(job_id) is not None:
+                    deleted += 1
+            except JobActiveError:
+                continue
+        return deleted
+
+    def _upload_copy_relative(self, input_path: str | Path) -> tuple[Path, Path] | None:
+        """Return (uploads_root, resolved target) when input is an uploaded copy."""
+        try:
+            uploads_root = self.settings.uploads_dir.resolve()
+            target = Path(input_path).resolve()
+            relative = target.relative_to(uploads_root)
+            if target == uploads_root:
+                return None
+        except (OSError, ValueError):
+            return None
+        return uploads_root, target
+
+    def _remove_upload_copy(self, input_path: str | Path) -> None:
+        """Delete an uploaded source copy; refer to inbox originals freely."""
+        located = self._upload_copy_relative(input_path)
+        if located is None:
+            return
+        uploads_root, target = located
+        relative = target.relative_to(uploads_root)
+        try:
+            if len(relative.parts) >= 2:
+                shutil.rmtree(uploads_root / relative.parts[0], ignore_errors=True)
+            elif len(relative.parts) == 1:
+                target.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("cannot remove upload copy %s: %s", input_path, exc)
+
+    def _cleanup_orphan_uploads(self) -> None:
+        """Remove upload folders not referenced by any queued/running job."""
+        if not self.settings.uploads_dir.is_dir():
+            return
+        active: set[str] = set()
+        for job_id in self.store.ids_by_status(JobStatus.QUEUED, JobStatus.RUNNING):
+            record = self.store.get(job_id)
+            if record is None:
+                continue
+            located = self._upload_copy_relative(record.input_path)
+            if located is None:
+                continue
+            uploads_root, target = located
+            relative = target.relative_to(uploads_root)
+            if relative.parts:
+                active.add(relative.parts[0])
+        for child in self.settings.uploads_dir.iterdir():
+            if child.name in active:
+                continue
+            try:
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("cannot remove orphan upload %s: %s", child, exc)
+
+    def _cleanup_files(self, record: JobRecord) -> None:
+        """Remove per-job work/output folders and uploaded source copies.
+
+        Files in the inbox folder (original videos and sidecar SRTs written next
+        to them) are never touched.
+        """
+        for directory in (
+            self.settings.output_dir / record.id,
+            self.settings.work_dir / record.id,
+        ):
+            shutil.rmtree(directory, ignore_errors=True)
+        self._remove_upload_copy(record.input_path)
+
+    # -- worker -------------------------------------------------------------
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            if not self._nas_ready.wait(timeout=0.25):
+                continue
+            try:
+                job_id = self._queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            try:
+                self._run_job(job_id)
+            except Exception:  # noqa: BLE001
+                logger.exception("Unexpected worker error for job %s", job_id)
+            finally:
+                self._queue.task_done()
+
+    def _run_job(self, job_id: str) -> None:
+        canceled_before_start: str | None = None
+        with self._state_lock:
+            record = self.store.get(job_id)
+            if record is None:
+                self._events.pop(job_id, None)
+                return
+            event = self._events.setdefault(job_id, threading.Event())
+            if record.status != JobStatus.QUEUED:
+                self._events.pop(job_id, None)
+                return
+            if event.is_set():
+                self.store.update(
+                    job_id,
+                    status=JobStatus.CANCELED,
+                    stage=Stage.CANCELED,
+                    finished_at=utc_now_iso(),
+                )
+                self._events.pop(job_id, None)
+                canceled_before_start = record.input_path
+            else:
+                started_at = utc_now_iso()
+                self.store.update(
+                    job_id,
+                    status=JobStatus.RUNNING,
+                    stage=Stage.PROBING,
+                    progress=1.0,
+                    started_at=started_at,
+                    stage_started_at=started_at,
+                    error=None,
+                )
+                record = self.store.get(job_id)
+                if record is None:
+                    self._events.pop(job_id, None)
+                    return
+        if canceled_before_start is not None:
+            self._remove_upload_copy(canceled_before_start)
+            return
+
+        work_dir = self.settings.work_dir / job_id
+        output_dir = self.settings.output_dir / job_id
+
+        current_stage = Stage.PROBING.value
+
+        def report(stage: Stage | str, progress: float, **details: object) -> None:
+            nonlocal current_stage
+            value = float(progress)
+            value = max(0.0, min(100.0, value))
+            stage_key = stage.value if isinstance(stage, Enum) else stage
+            fields: dict[str, object] = {"stage": stage, "progress": value}
+            if stage_key != current_stage:
+                fields["stage_started_at"] = utc_now_iso()
+                current_stage = stage_key
+                if "waiting_for" not in details:
+                    fields["waiting_for"] = None
+            if "waiting_for" in details:
+                raw_waiting = details["waiting_for"]
+                fields["waiting_for"] = str(raw_waiting) if raw_waiting else None
+            for token_key in (
+                "llm_prompt_tokens",
+                "llm_completion_tokens",
+                "llm_total_tokens",
+                "llm_cached_tokens",
+                "llm_requests",
+            ):
+                if token_key in details and details[token_key] is not None:
+                    fields[token_key] = max(0, int(details[token_key]))  # type: ignore[arg-type]
+            if "latest_source_text" in details:
+                fields["latest_source_text"] = details["latest_source_text"] or ""
+            if "latest_translation_text" in details:
+                fields["latest_translation_text"] = details["latest_translation_text"] or ""
+            for time_key in (
+                "latest_start",
+                "latest_end",
+                "latest_translation_start",
+                "latest_translation_end",
+            ):
+                if details.get(time_key) is not None:
+                    fields[time_key] = float(details[time_key])
+            if details.get("duration"):
+                fields["duration"] = float(details["duration"])  # type: ignore[arg-type]
+            if details.get("detected_language"):
+                fields["detected_language"] = details["detected_language"]
+            self.store.update(job_id, **fields)
+
+        def check_cancel() -> None:
+            if event.is_set():
+                raise JobCancelled()
+
+        preserve_upload = False
+        try:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            result: PipelineResult = self.runner(
+                Path(record.input_path),
+                record.params,
+                self.settings,
+                work_dir,
+                output_dir,
+                report,
+                check_cancel,
+            )
+            if result.output_mode_actual == "replace":
+                # An uploaded copy is temporary and would normally be removed at
+                # job end. Keep the replaced video by moving it into the job's
+                # downloadable output folder first.
+                located = self._upload_copy_relative(record.input_path)
+                if located is not None:
+                    _, uploaded_path = located
+                    suffix = uploaded_path.suffix.lower() or ".mp4"
+                    dest = output_dir / (
+                        f"{safe_output_stem(record.input_name)}.{record.params.target_lang}{suffix}"
+                    )
+                    try:
+                        shutil.move(str(uploaded_path), str(dest))
+                        result.artifacts.append(
+                            Artifact(name=dest.name, kind="video", size=dest.stat().st_size)
+                        )
+                    except OSError as exc:
+                        preserve_upload = True
+                        logger.warning("cannot move replaced upload to output: %s", exc)
+                        result.warnings.append(
+                            f"替换成功，但无法把上传视频移到输出目录：{exc}"
+                        )
+            if event.is_set():
+                raise JobCancelled()
+            self.store.update(
+                job_id,
+                status=JobStatus.DONE,
+                stage=Stage.DONE,
+                progress=100.0,
+                artifacts=result.artifacts,
+                warnings=result.warnings,
+                detected_language=result.detected_language,
+                translated=result.translated,
+                waiting_for=None,
+                llm_prompt_tokens=max(0, int(result.llm_prompt_tokens)),
+                llm_completion_tokens=max(0, int(result.llm_completion_tokens)),
+                llm_total_tokens=max(0, int(result.llm_total_tokens)),
+                llm_cached_tokens=max(0, int(result.llm_cached_tokens)),
+                llm_requests=max(0, int(result.llm_requests)),
+                output_mode_actual=result.output_mode_actual,
+                result_size=result.result_size,
+                result_mtime_ns=result.result_mtime_ns,
+                error=None,
+                finished_at=utc_now_iso(),
+            )
+            logger.info("job %s done: %s artifacts=%d", job_id, record.input_name, len(result.artifacts))
+        except JobCancelled:
+            self.store.update(
+                job_id,
+                status=JobStatus.CANCELED,
+                stage=Stage.CANCELED,
+                waiting_for=None,
+                finished_at=utc_now_iso(),
+                error=None,
+            )
+            logger.info("job %s canceled", job_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("job %s failed", job_id)
+            self.store.update(
+                job_id,
+                status=JobStatus.FAILED,
+                stage=Stage.FAILED,
+                waiting_for=None,
+                error=self._format_error(exc),
+                finished_at=utc_now_iso(),
+            )
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            if not preserve_upload:
+                self._remove_upload_copy(record.input_path)
+            with self._state_lock:
+                self._events.pop(job_id, None)
+
+    @staticmethod
+    def _format_error(exc: Exception) -> str:
+        message = str(exc) if isinstance(exc, SubtitleDockError) else f"{type(exc).__name__}: {exc}"
+        message = message.strip() or type(exc).__name__
+        return message[:2000]

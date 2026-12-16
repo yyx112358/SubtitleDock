@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+from subtitledock.subtitles import (
+    SubtitleConfig,
+    analyze_cues,
+    build_cues,
+    finalize_timings,
+    format_srt,
+    wrap_cues,
+    wrap_text,
+)
+from subtitledock.types import Cue, Segment, Word
+
+
+def _cfg(**overrides) -> SubtitleConfig:
+    values = dict(
+        max_lines=2,
+        width_latin=20,
+        width_cjk=10,
+        max_duration=5.0,
+        min_duration=0.2,
+        min_gap=0.05,
+        merge_gap=0.0,
+        pause_break=1.0,
+    )
+    values.update(overrides)
+    return SubtitleConfig(**values)
+
+
+def test_wrap_english_preserves_text_and_respects_preferred_lines():
+    text = "This is a fairly long subtitle line that should wrap into several lines."
+    lines, overflow = wrap_text(text, 20, 2)
+    assert len(lines) >= 2
+    assert overflow is (len(lines) > 2)
+    assert " ".join(lines) == text
+    assert all(len(line) <= 21 for line in lines)
+
+
+def test_wrap_cjk_moves_closing_punctuation():
+    text = "这是一段比较长的中文字幕，用来测试换行时标点符号不会跑到下一行开头。"
+    lines, overflow = wrap_text(text, 10, 2)
+    assert overflow
+    assert "".join(lines) == text
+    assert all(not line[0] in "，。！？；：、" for line in lines[1:])
+    assert all(len(line) <= 11 for line in lines)
+
+
+def test_wrap_long_word_is_split_without_loss():
+    lines, _ = wrap_text("supercalifragilisticexpialidocious", 8, 2)
+    assert "".join(lines) == "supercalifragilisticexpialidocious"
+    assert all(len(line) <= 8 for line in lines)
+
+
+def test_build_cues_splits_long_segment_and_keeps_order():
+    texts = [
+        "This",
+        " is",
+        " a",
+        " long",
+        " sentence",
+        " that",
+        " should",
+        " be",
+        " split",
+        " into",
+        " several",
+        " subtitle",
+        " cues",
+        " for",
+        " testing.",
+    ]
+    words: list[Word] = []
+    cursor = 0.0
+    for text in texts:
+        start = cursor
+        end = cursor + 0.25
+        words.append(Word(start=start, end=end, word=text))
+        cursor = end
+    segment = Segment(start=0.0, end=cursor, text="".join(texts), words=words)
+    cfg = _cfg(width_latin=12, max_duration=5.0)
+    cues = build_cues([segment], cfg, "en")
+
+    assert len(cues) >= 2
+    assert all(cue.text for cue in cues)
+    for index, cue in enumerate(cues):
+        assert cue.end > cue.start
+        assert len(cue.text) <= cfg.max_chars("en")
+        if index:
+            assert cue.start >= cues[index - 1].end - 0.001
+        assert cue.end - cue.start <= cfg.max_duration + 0.001
+    assert "".join(" ".join(cue.text.split()) for cue in cues).replace(" ", "") == "".join(texts).replace(" ", "")
+
+
+def test_build_cues_without_word_timestamps_uses_proportional_times():
+    segment = Segment(
+        start=1.0,
+        end=7.0,
+        text="这是一个没有词时间戳的测试句子。它应该被切成多条字幕。",
+        words=[],
+    )
+    cfg = _cfg(width_cjk=8, max_duration=2.0)
+    cues = build_cues([segment], cfg, "zh")
+    assert len(cues) >= 2
+    assert cues[0].start >= 1.0
+    assert all(cue.end > cue.start for cue in cues)
+    for index, cue in enumerate(cues[1:], 1):
+        assert cue.start >= cues[index - 1].end - 0.001
+    assert "".join(cue.text for cue in cues) == "这是一个没有词时间戳的测试句子。它应该被切成多条字幕。"
+
+
+def test_finalize_timings_fixes_overlap_and_invalid_durations():
+    cues = [
+        Cue(0.0, 0.1, "a"),
+        Cue(0.05, 0.2, "b"),
+        Cue(2.0, 2.0, "c"),
+    ]
+    cfg = _cfg(min_duration=0.5, min_gap=0.1, max_duration=5.0)
+    result = finalize_timings(cues, cfg)
+    assert len(result) == 3
+    for index, cue in enumerate(result):
+        assert cue.end > cue.start
+        assert cue.end - cue.start >= 0.49
+        if index:
+            assert cue.start >= result[index - 1].end + 0.099
+
+
+def test_format_srt_and_layout_warnings():
+    cues = [
+        Cue(1.0, 2.5, "Hello", ["Hello"]),
+        Cue(3661.001, 3662.0, "中文", ["中", "文"]),
+    ]
+    srt = format_srt(cues)
+    assert "1\n00:00:01,000 --> 00:00:02,500\nHello" in srt
+    assert "2\n01:01:01,001 --> 01:01:02,000\n中\n文" in srt
+    assert srt.endswith("\n")
+
+    long_cue = Cue(0.0, 1.0, "1234567890", [])
+    cfg = _cfg(width_cjk=4, max_lines=1, max_cps_cjk=1.0)
+    wrap_cues([long_cue], cfg, "zh")
+    warnings = analyze_cues([long_cue], cfg, "zh")
+    assert any("超过" in warning for warning in warnings)
+
+
+def test_chinese_uses_cjk_widths():
+    cfg = _cfg()
+    assert cfg.max_chars("zh") == 20
+    assert cfg.max_chars("ja") == 20
+    assert cfg.max_chars("en") == 40
+
+
+def test_bilingual_srt_stacks_source_above_translation_each_wrapped():
+    cfg = _cfg(width_latin=10, width_cjk=5, max_lines=2)
+    cue = Cue(
+        0.0,
+        2.0,
+        "一二三四五六七八",
+        source_text="one two three four",
+    )
+    wrap_cues([cue], cfg, "zh", source_language="en", bilingual=True)
+    assert len(cue.source_lines) == 2
+    assert len(cue.lines) == 2
+    srt = format_srt([cue], bilingual=True)
+    block = srt.strip().split("\n")
+    assert block[0] == "1"
+    assert block[1] == "00:00:00,000 --> 00:00:02,000"
+    body = block[2:]
+    assert "\n".join(body) == "\n".join(cue.source_lines + cue.lines)
+    # Without the flag the SRT stays monolingual.
+    mono = format_srt([cue], bilingual=False)
+    assert "one two" not in mono
+    assert "\n".join(mono.strip().split("\n")[2:]) == "\n".join(cue.lines)

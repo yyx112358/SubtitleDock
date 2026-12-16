@@ -1,0 +1,39 @@
+services:
+  app:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04}
+        APT_MIRROR: ${APT_MIRROR:-}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    image: subtitledock:local
+    restart: unless-stopped
+    # Required when NAS_UNC is set: the web login page mounts the SMB/CIFS
+    # share at /inbox from inside the container. No credentials are stored in
+    # .env, compose secrets, the database or the host filesystem.
+    privileged: true
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+      INBOX_DIR: /inbox
+      MODEL_DIR: /models
+      # Overridable at startup by scripts\start.cmd --inbox local|nas|auto
+      # (and --inbox-path) without editing .env.
+      INBOX_MODE: ${INBOX_MODE:-auto}
+      NAS_UNC: ${NAS_UNC:-}
+      NAS_VERS: ${NAS_VERS:-3.0}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./data:/data
+      - ./models:/models
+      - ${INBOX_HOST_PATH:-./inbox}:/inbox
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    stop_grace_period: 20s

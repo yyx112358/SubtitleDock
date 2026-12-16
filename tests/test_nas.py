@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from subtitledock import nas
+from subtitledock.config import Settings
+from subtitledock.nas import NasError, NasMounter, friendly_mount_error
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(
+        data_dir=tmp_path / "data",
+        inbox_dir=tmp_path / "inbox",
+        model_dir=tmp_path / "models",
+        llm_api_key="test-key",
+        llm_base_url="http://127.0.0.1:9/v1",
+        llm_model="test-model",
+        nas_unc="//192.168.1.10/share/--NOT YET",
+        nas_vers="3.0",
+    )
+
+
+def test_mount_uses_temporary_credentials_file_and_removes_it(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    cred_dir = tmp_path / "shm"
+    mounter = NasMounter(settings, cred_dir=cred_dir)
+    observed = {}
+    state = {"mounted": False}
+
+    monkeypatch.setattr(nas, "is_cifs_mounted", lambda path: state["mounted"])
+
+    def fake_run(cmd, **kwargs):
+        joined = " ".join(cmd)
+        assert "secret-pw" not in joined
+        assert "password=" not in joined
+        options = cmd[cmd.index("-o") + 1]
+        cred_path = Path(options.split(",")[0].split("=", 1)[1])
+        assert cred_path.parent == cred_dir
+        if os.name == "posix":
+            assert cred_path.stat().st_mode & 0o777 == 0o600
+        observed["content"] = cred_path.read_text(encoding="utf-8")
+        observed["cmd"] = cmd
+        observed["options"] = options
+        state["mounted"] = True
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(nas.subprocess, "run", fake_run)
+    mounter.mount("alice", "secret-pw", domain="WORKGROUP", vers="3.1.1")
+
+    assert observed["content"].splitlines() == [
+        "username=alice",
+        "password=secret-pw",
+        "domain=WORKGROUP",
+    ]
+    assert observed["cmd"][:5] == [
+        "mount",
+        "-t",
+        "cifs",
+        "//192.168.1.10/share/--NOT YET",
+        str(settings.inbox_dir),
+    ]
+    assert "vers=3.1.1" in observed["options"]
+    assert "iocharset=utf8" in observed["options"]
+    # The temporary credentials file is gone right after mount returns.
+    assert list(cred_dir.iterdir()) == []
+
+
+def test_mount_failure_is_mapped_and_password_never_leaks(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    cred_dir = tmp_path / "shm"
+    mounter = NasMounter(settings, cred_dir=cred_dir)
+    monkeypatch.setattr(nas, "is_cifs_mounted", lambda path: False)
+
+    def fake_run(cmd, **kwargs):
+        return SimpleNamespace(
+            returncode=32,
+            stdout="",
+            stderr="mount error(13): Permission denied\nRefer to the mount.cifs(8) manual page",
+        )
+
+    monkeypatch.setattr(nas.subprocess, "run", fake_run)
+    with pytest.raises(NasError) as excinfo:
+        mounter.mount("alice", "wrong-pw")
+
+    message = str(excinfo.value)
+    assert "用户名或密码错误" in message
+    assert "wrong-pw" not in message
+    assert list(cred_dir.iterdir()) == []
+
+
+def test_mount_validates_inputs(tmp_path):
+    settings = _settings(tmp_path)
+    mounter = NasMounter(settings, cred_dir=tmp_path / "shm")
+
+    with pytest.raises(NasError):
+        mounter.mount("alice", "line1\nline2")
+    with pytest.raises(NasError):
+        mounter.mount("alice", "pw", vers="3.0,evil=1")
+    with pytest.raises(NasError):
+        mounter.mount("alice\nbob", "pw")
+    with pytest.raises(NasError):
+        mounter.mount("", "pw")
+
+
+def test_required_flag_uses_settings(tmp_path):
+    settings = _settings(tmp_path)
+    mounter = NasMounter(settings, cred_dir=tmp_path)
+    assert mounter.required is True
+    assert mounter.unc == "//192.168.1.10/share/--NOT YET"
+    assert mounter.vers == "3.0"
+    assert mounter.mounted() is False  # no cifs entry for the test path
+
+    settings.nas_unc = ""
+    assert mounter.required is False
+    assert mounter.mounted() is False
+
+
+def test_friendly_mount_errors():
+    assert "SMB" in friendly_mount_error("mount error(22): Invalid argument")
+    assert "超时" in friendly_mount_error("mount error(115)")
+    assert "不存在" in friendly_mount_error("mount error(2): No such file or directory")
+    assert "无法连接" in friendly_mount_error("mount error(112): Host is down")
+    assert "挂载 NAS 失败" in friendly_mount_error("something unexpected")
+
+
+def test_inbox_mode_controls_whether_nas_is_required(tmp_path):
+    settings = _settings(tmp_path)
+    mounter = NasMounter(settings, cred_dir=tmp_path)
+
+    settings.inbox_mode = "auto"
+    assert settings.nas_required is True
+    assert mounter.required is True
+
+    settings.inbox_mode = "local"
+    assert settings.nas_required is False
+    assert mounter.required is False
+
+    settings.inbox_mode = "nas"
+    settings.nas_unc = ""
+    assert settings.nas_required is True
+    assert mounter.required is True
+
+    with pytest.raises(ValueError):
+        Settings(
+            data_dir=tmp_path,
+            inbox_dir=tmp_path,
+            model_dir=tmp_path,
+            llm_api_key="test-key",
+            inbox_mode="bogus",
+        )

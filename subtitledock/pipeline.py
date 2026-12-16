@@ -1,0 +1,640 @@
+"""End-to-end processing pipeline: media -> ASR -> cues -> translation -> SRT/MP4."""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from contextlib import contextmanager
+from dataclasses import asdict
+from pathlib import Path
+from typing import Callable, Iterator
+from urllib.parse import urlparse
+
+from .asr import transcribe_audio
+from .config import Settings
+from .errors import JobCancelled, PipelineError, ReplaceFallback
+from .files import safe_output_stem
+from .languages import base_language
+from .media import (
+    expected_embedded_subtitle_count,
+    extract_audio,
+    mux_embedded_local,
+    mux_subtitles_into_mp4,
+    probe_media,
+    publish_replaced_video,
+    replace_subtitle_codec,
+    verify_embedded_media,
+)
+from .schemas import JobParams, Stage
+from .subtitles import (
+    SubtitleConfig,
+    analyze_cues,
+    build_cues,
+    format_srt,
+    wrap_cues,
+)
+from .translate import LLMTranslator
+from .types import Artifact, PipelineResult, Segment, Transcript, Word
+
+logger = logging.getLogger(__name__)
+
+ReportFn = Callable[..., None]
+CancelCheck = Callable[[], None]
+
+# Only one job may run each heavy stage at a time. Running several FFmpeg
+# extractions or muxes in parallel mostly just competes for CPU/disk, and GPU
+# ASR is inherently serial. Jobs still overlap across different stages (one
+# extracting while another transcribes or translates).
+_STAGE_LOCKS: dict[Stage, threading.Lock] = {
+    Stage.EXTRACTING: threading.Lock(),
+    Stage.TRANSCRIBING: threading.Lock(),
+    Stage.TRANSLATING: threading.Lock(),
+    Stage.MUXING: threading.Lock(),
+}
+
+
+@contextmanager
+def _exclusive_stage(
+    stage: Stage,
+    cancel_check: CancelCheck,
+    on_wait: Callable[[], None] | None = None,
+) -> Iterator[None]:
+    lock = _STAGE_LOCKS[stage]
+    reported_wait = False
+    while True:
+        cancel_check()
+        if lock.acquire(timeout=0.2):
+            break
+        if not reported_wait and on_wait is not None:
+            reported_wait = True
+            on_wait()
+    try:
+        cancel_check()
+        yield
+    finally:
+        lock.release()
+
+
+def _usage_details(translator: object | None) -> dict[str, int]:
+    usage = getattr(translator, "usage", None)
+    if not isinstance(usage, dict):
+        return {}
+    mapping = {
+        "prompt_tokens": "llm_prompt_tokens",
+        "completion_tokens": "llm_completion_tokens",
+        "total_tokens": "llm_total_tokens",
+        "cached_tokens": "llm_cached_tokens",
+        "requests": "llm_requests",
+    }
+    details: dict[str, int] = {}
+    for source, target in mapping.items():
+        value = usage.get(source)
+        if value is not None:
+            details[target] = int(value)
+    return details
+
+
+def _sum_usage(*parts: dict[str, int]) -> dict[str, int]:
+    keys = (
+        "llm_prompt_tokens",
+        "llm_completion_tokens",
+        "llm_total_tokens",
+        "llm_cached_tokens",
+        "llm_requests",
+    )
+    combined: dict[str, int] = {}
+    for key in keys:
+        if any(key in part for part in parts):
+            combined[key] = sum(int(part.get(key, 0)) for part in parts)
+    return combined
+
+
+def _transcript_payload(
+    input_name: str, model_name: str, transcript: Transcript
+) -> dict:
+    return {
+        "input": input_name,
+        "model": model_name,
+        "detected_language": transcript.language,
+        "language_probability": transcript.language_probability,
+        "duration": transcript.duration,
+        "segments": [asdict(segment) for segment in transcript.segments],
+    }
+
+
+def _load_cached_transcript(path: Path, model_name: str) -> Transcript | None:
+    """Load the work-dir transcript written before translation started.
+
+    A service restart between ASR and SRT generation reuses it instead of
+    transcribing the whole video again.
+    """
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("model") != model_name:
+            return None
+        segments = [
+            Segment(
+                start=float(item["start"]),
+                end=float(item["end"]),
+                text=str(item["text"]),
+                words=[
+                    Word(
+                        start=float(word["start"]),
+                        end=float(word["end"]),
+                        word=str(word["word"]),
+                    )
+                    for word in item.get("words", [])
+                ],
+            )
+            for item in data.get("segments", [])
+        ]
+        if not segments:
+            return None
+        return Transcript(
+            language=str(data.get("detected_language") or "unknown"),
+            language_probability=float(data.get("language_probability") or 0.0),
+            duration=float(data.get("duration") or 0.0),
+            segments=segments,
+        )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("ignoring unreadable transcript cache %s: %s", path, exc)
+        return None
+
+
+def _is_local_llm(base_url: str) -> bool:
+    host = (urlparse((base_url or "").strip()).hostname or "").lower()
+    if not host:
+        return False
+    if host in {"localhost", "127.0.0.1", "::1", "host.docker.internal"}:
+        return True
+    if host.startswith("192.168.") or host.startswith("10.") or host.startswith("172."):
+        return True
+    # Bare hostnames are typically containers on a user-defined Docker network.
+    return "." not in host
+
+
+def run_pipeline(
+    input_path: Path,
+    params: JobParams,
+    settings: Settings,
+    work_dir: Path,
+    output_dir: Path,
+    report: ReportFn,
+    cancel_check: CancelCheck,
+) -> PipelineResult:
+    input_path = Path(input_path)
+    work_dir = Path(work_dir)
+    output_dir = Path(output_dir)
+    warnings: list[str] = []
+
+    def emit(stage: Stage, progress: float, **details: object) -> None:
+        report(stage, max(0.0, min(100.0, float(progress))), **details)
+
+    cancel_check()
+    emit(Stage.PROBING, 1.0)
+    media = probe_media(input_path)
+    if not media.has_audio:
+        raise PipelineError("该文件没有音频轨道，无法生成字幕。")
+    if media.duration > 0:
+        emit(Stage.PROBING, 1.0, duration=float(media.duration))
+    if media.duration <= 0:
+        warnings.append("未能读取媒体时长，识别进度可能不准确。")
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    cancel_check()
+    audio_path = work_dir / "audio16k.wav"
+
+    def on_extract_progress(fraction: float) -> None:
+        emit(Stage.EXTRACTING, 2.0 + 10.0 * max(0.0, min(1.0, fraction)))
+
+    with _exclusive_stage(
+        Stage.EXTRACTING,
+        cancel_check,
+        lambda: emit(Stage.EXTRACTING, 2.0, waiting_for=Stage.EXTRACTING.value),
+    ):
+        emit(Stage.EXTRACTING, 2.0, waiting_for="")
+        extract_audio(
+            input_path,
+            audio_path,
+            media.audio_stream_index,
+            duration=media.duration,
+            progress_cb=on_extract_progress,
+            cancel_check=cancel_check,
+        )
+    emit(Stage.EXTRACTING, 12.0)
+
+    cancel_check()
+    model_name = (params.model or settings.asr_model).strip()
+    if not model_name:
+        raise PipelineError("未配置语音识别模型（ASR_MODEL 或任务的 model 参数）。")
+    source_setting = None if params.source_lang == "auto" else params.source_lang
+    emit(Stage.TRANSCRIBING, 12.0)
+    target_lang = params.target_lang
+
+    preview_enabled = (
+        (settings.preview_translation if params.preview_translation is None else params.preview_translation)
+        and bool((settings.llm_base_url or "").strip())
+        and bool((settings.llm_model or "").strip())
+        and (bool(settings.llm_api_key) or _is_local_llm(settings.llm_base_url))
+    )
+    preview_batch_size = max(1, int(settings.preview_translation_segments))
+    preview_source_lang: str | None = (
+        None if params.source_lang == "auto" else params.source_lang
+    )
+    preview_translator: LLMTranslator | None = None
+    preview_usage: dict[str, int] = {}
+    preview_buffer: list[tuple[str, float, float]] = []
+    preview_last_key: tuple[float, float, str] | None = None
+    preview_disabled = not preview_enabled
+
+    def on_asr_progress(
+        fraction: float,
+        latest_text: str | None = None,
+        latest_start: float | None = None,
+        latest_end: float | None = None,
+        detected_language: str | None = None,
+    ) -> None:
+        nonlocal preview_source_lang, preview_translator, preview_usage
+        nonlocal preview_last_key, preview_disabled
+        details: dict[str, object] = {}
+        if latest_text:
+            details["latest_source_text"] = latest_text
+        if latest_start is not None:
+            details["latest_start"] = float(latest_start)
+        if latest_end is not None:
+            details["latest_end"] = float(latest_end)
+        if preview_source_lang is None and detected_language:
+            preview_source_lang = detected_language
+
+        if (
+            not preview_disabled
+            and latest_text
+            and latest_start is not None
+            and latest_end is not None
+            and preview_source_lang
+            and base_language(preview_source_lang) != base_language(target_lang)
+        ):
+            key = (float(latest_start), float(latest_end), latest_text)
+            if key != preview_last_key:
+                preview_last_key = key
+                preview_buffer.append((latest_text, float(latest_start), float(latest_end)))
+                if len(preview_buffer) >= preview_batch_size:
+                    batch = list(preview_buffer)
+                    preview_buffer.clear()
+                    cancel_check()
+                    try:
+                        if preview_translator is None:
+                            preview_translator = LLMTranslator(settings)
+                        translated_block = preview_translator.translate_block(  # type: ignore[attr-defined]
+                            "\n".join(text for text, _, _ in batch),
+                            source_lang=preview_source_lang,
+                            target_lang=target_lang,
+                            glossary=params.glossary,
+                            cancel_check=cancel_check,
+                        )
+                    except JobCancelled:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - preview must never fail the job
+                        preview_disabled = True
+                        logger.info("live preview translation disabled: %s", exc)
+                    else:
+                        if translated_block:
+                            preview_usage = _usage_details(preview_translator)
+                            details["latest_translation_text"] = translated_block
+                            details["latest_translation_start"] = batch[0][1]
+                            details["latest_translation_end"] = batch[-1][2]
+                            details.update(preview_usage)
+
+        emit(
+            Stage.TRANSCRIBING,
+            12.0 + 53.0 * max(0.0, min(1.0, fraction)),
+            **details,
+        )
+
+    asr_settings = settings
+    asr_updates: dict[str, object] = {
+        f"asr_{key}": value
+        for key, value in params.asr.model_dump(exclude_none=True).items()
+    }
+    if params.vad_filter is not None:
+        asr_updates["asr_vad_filter"] = params.vad_filter
+    if asr_updates:
+        # Keep the global Settings object immutable while two workers run jobs
+        # with different VAD/advanced options.
+        asr_settings = settings.model_copy(update=asr_updates)
+
+    cache_path = work_dir / "transcript.json"
+    transcript = _load_cached_transcript(cache_path, model_name)
+    if transcript is not None:
+        logger.info(
+            "reusing %d cached transcript segment(s) for %s",
+            len(transcript.segments),
+            input_path.name,
+        )
+        last = transcript.segments[-1]
+        total = transcript.duration or media.duration
+        fraction = max(0.0, min(1.0, last.end / total)) if total > 0 else 1.0
+        on_asr_progress(fraction, last.text, last.start, last.end)
+    else:
+        with _exclusive_stage(
+            Stage.TRANSCRIBING,
+            cancel_check,
+            lambda: emit(Stage.TRANSCRIBING, 12.0, waiting_for=Stage.TRANSCRIBING.value),
+        ):
+            emit(Stage.TRANSCRIBING, 12.0, waiting_for="")
+            transcript = transcribe_audio(
+                asr_settings,
+                model_name,
+                audio_path,
+                source_setting,
+                media.duration,
+                on_asr_progress,
+                cancel_check,
+                checkpoint_path=work_dir / "asr_checkpoint.jsonl",
+            )
+        cache_path.write_text(
+            json.dumps(
+                _transcript_payload(input_path.name, model_name, transcript),
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+    if not transcript.segments:
+        raise PipelineError("没有识别到语音内容（可能是纯音乐、静音或音频过短）。")
+
+    detected = base_language(transcript.language) or "unknown"
+    source_lang = params.source_lang if params.source_lang != "auto" else detected
+    stem = safe_output_stem(input_path.name)
+
+    transcript_path = output_dir / f"{stem}.transcript.json"
+    transcript_payload = _transcript_payload(input_path.name, model_name, transcript)
+    transcript_path.write_text(
+        json.dumps(transcript_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    emit(Stage.SEGMENTING, 65.0, detected_language=detected)
+    cancel_check()
+    source_cfg = SubtitleConfig.from_settings(settings)
+    cues = build_cues(transcript.segments, source_cfg, source_lang)
+    if not cues:
+        raise PipelineError("没有生成可用的字幕内容。")
+    emit(Stage.SEGMENTING, 68.0)
+
+    translated = False
+    llm_usage: dict[str, int] = dict(preview_usage)
+    if base_language(source_lang) != base_language(target_lang):
+        if not (settings.llm_base_url or "").strip() or not (settings.llm_model or "").strip():
+            raise PipelineError("未配置 LLM_BASE_URL 或 LLM_MODEL，无法翻译字幕。")
+        if not settings.llm_api_key and not _is_local_llm(settings.llm_base_url):
+            raise PipelineError(
+                "未配置 LLM_API_KEY，无法调用云端翻译。请在 .env 中设置 LLM_API_KEY，"
+                "或将目标语言设为与源语言相同以只生成原文字幕。"
+            )
+        cancel_check()
+
+        def on_translation_progress(fraction: float, **extra: object) -> None:
+            details = _sum_usage(_usage_details(translator), preview_usage)
+            details.update(extra)
+            emit(
+                Stage.TRANSLATING,
+                68.0 + 20.0 * max(0.0, min(1.0, fraction)),
+                **details,
+            )
+
+        with _exclusive_stage(
+            Stage.TRANSLATING,
+            cancel_check,
+            lambda: emit(Stage.TRANSLATING, 68.0, waiting_for=Stage.TRANSLATING.value),
+        ):
+            emit(Stage.TRANSLATING, 68.0, waiting_for="")
+            target_cfg = SubtitleConfig.from_settings(settings)
+            translator = LLMTranslator(settings)
+
+            def on_translation_live(
+                source_text: str,
+                translated_text: str,
+                fraction: float,
+                start: float | None = None,
+                end: float | None = None,
+            ) -> None:
+                extra: dict[str, object] = {
+                    "latest_source_text": source_text,
+                    "latest_translation_text": translated_text,
+                }
+                if start is not None:
+                    extra["latest_start"] = float(start)
+                    extra["latest_translation_start"] = float(start)
+                if end is not None:
+                    extra["latest_end"] = float(end)
+                    extra["latest_translation_end"] = float(end)
+                on_translation_progress(fraction, **extra)
+
+            cues = translator.translate(
+                cues,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                glossary=params.glossary,
+                max_chars=target_cfg.max_chars(target_lang),
+                progress_cb=on_translation_progress,
+                cancel_check=cancel_check,
+                live_cb=on_translation_live,
+                checkpoint_path=work_dir / "translate_checkpoint.json",
+            )
+            translated = True
+            llm_usage = _sum_usage(_usage_details(translator), preview_usage)
+            warnings.extend(getattr(translator, "warnings", []) or [])
+            emit(
+                Stage.TRANSLATING,
+                88.0,
+                waiting_for="",
+                **llm_usage,
+            )
+
+    cancel_check()
+    emit(Stage.RENDERING, 88.0)
+    target_cfg = SubtitleConfig.from_settings(settings)
+    bilingual = bool(params.bilingual) and translated
+    if params.bilingual and not translated:
+        warnings.append("源语言与目标语言相同，已忽略双语字幕选项。")
+    wrap_cues(
+        cues,
+        target_cfg,
+        target_lang,
+        source_language=source_lang,
+        bilingual=bilingual,
+    )
+    warnings.extend(analyze_cues(cues, target_cfg, target_lang))
+    srt_text = format_srt(cues, bilingual=bilingual)
+    if not srt_text.strip():
+        raise PipelineError("生成字幕文件失败：字幕内容为空。")
+
+    srt_path = output_dir / f"{stem}.{target_lang}.srt"
+    srt_path.write_text(srt_text, encoding="utf-8", newline="\n")
+    artifacts: list[Artifact] = [
+        Artifact(name=srt_path.name, kind="subtitle", size=srt_path.stat().st_size)
+    ]
+    emit(Stage.RENDERING, 92.0)
+
+    output_mode = params.output_mode
+    sidecar = output_mode == "sidecar"
+    replace_mode = output_mode == "replace"
+    should_mux = params.mux if output_mode is None else output_mode == "mp4"
+    if sidecar:
+        actual_mode = "sidecar"
+    elif replace_mode:
+        # Becomes "replace" only after the atomic swap succeeds.
+        actual_mode = "fallback_sidecar"
+    elif should_mux:
+        actual_mode = "mp4"
+    else:
+        actual_mode = "output_only"
+    result_size: int | None = None
+    result_mtime_ns: int | None = None
+
+    def write_sidecar_srt() -> Path:
+        sidecar_path = input_path.parent / srt_path.name
+        try:
+            if sidecar_path.resolve() != srt_path.resolve():
+                sidecar_path.write_text(srt_text, encoding="utf-8", newline="\n")
+        except OSError as exc:
+            raise PipelineError(f"无法把字幕写入原视频同目录：{exc}") from exc
+        return sidecar_path
+
+    if sidecar:
+        sidecar_path = write_sidecar_srt()
+        warnings.append(f"SRT 已同时写入原视频同目录：{sidecar_path}")
+        emit(Stage.MUXING, 100.0)
+
+    if replace_mode:
+        cancel_check()
+        fallback_reason: str | None = None
+        codec = replace_subtitle_codec(input_path)
+        if not media.has_video:
+            fallback_reason = "输入文件没有视频画面"
+        elif codec is None:
+            fallback_reason = f"容器格式 {input_path.suffix or '未知'} 不支持通用软字幕内嵌"
+        if fallback_reason is None:
+            local_embed = work_dir / f"subtitledock-embed{input_path.suffix.lower()}"
+            with _exclusive_stage(
+                Stage.MUXING,
+                cancel_check,
+                lambda: emit(Stage.MUXING, 92.0, waiting_for=Stage.MUXING.value),
+            ):
+                emit(Stage.MUXING, 92.0, waiting_for="")
+                try:
+                    if local_embed.exists():
+                        local_embed.unlink()
+                    mux_embedded_local(
+                        input_path,
+                        srt_path,
+                        local_embed,
+                        media,
+                        target_lang,
+                        codec,
+                        cancel_check,
+                    )
+                    emit(Stage.MUXING, 95.0)
+                    expected_subs = expected_embedded_subtitle_count(media, target_lang)
+                    verify_embedded_media(local_embed, media, target_lang, expected_subs)
+                    emit(Stage.MUXING, 96.0)
+                    result_size, result_mtime_ns = publish_replaced_video(
+                        local_embed,
+                        input_path,
+                        media,
+                        target_lang,
+                        work_dir.name or "job",
+                        cancel_check,
+                        lambda fraction: emit(
+                            Stage.MUXING, 96.0 + 3.5 * max(0.0, min(1.0, fraction))
+                        ),
+                    )
+                    actual_mode = "replace"
+                    warnings.append(f"已内嵌字幕并替换原视频：{input_path}")
+                except JobCancelled:
+                    raise
+                except ReplaceFallback as exc:
+                    fallback_reason = str(exc)
+                except PipelineError as exc:
+                    fallback_reason = str(exc)
+                except Exception as exc:  # noqa: BLE001 - never risk the original
+                    logger.exception("replace mode failed for %s; falling back", input_path.name)
+                    fallback_reason = f"{type(exc).__name__}: {exc}"
+                finally:
+                    try:
+                        local_embed.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        if fallback_reason is not None:
+            cancel_check()
+            sidecar_path = write_sidecar_srt()
+            actual_mode = "fallback_sidecar"
+            warnings.append(
+                f"未内嵌字幕：{fallback_reason}。已回退为外挂 SRT：{sidecar_path}"
+            )
+        emit(Stage.MUXING, 100.0)
+
+    elif should_mux and media.has_video:
+        cancel_check()
+        with _exclusive_stage(
+            Stage.MUXING,
+            cancel_check,
+            lambda: emit(Stage.MUXING, 92.0, waiting_for=Stage.MUXING.value),
+        ):
+            emit(Stage.MUXING, 92.0, waiting_for="")
+            mp4_path = output_dir / f"{stem}.{target_lang}.mp4"
+            mode = mux_subtitles_into_mp4(
+                input_path,
+                srt_path,
+                mp4_path,
+                media,
+                target_lang,
+            )
+            if mode == "audio_reencoded":
+                warnings.append("原始音频编码无法直接放入 MP4，已自动将音频重新编码为 AAC。")
+            elif mode == "video_reencoded":
+                warnings.append("原始视频编码无法直接放入 MP4，已自动重新编码视频和音频。")
+            artifacts.append(Artifact(name=mp4_path.name, kind="video", size=mp4_path.stat().st_size))
+        emit(Stage.MUXING, 100.0)
+    else:
+        if should_mux and not media.has_video:
+            warnings.append("输入文件没有视频画面，跳过 MP4 封装。")
+            actual_mode = "output_only"
+        if not sidecar:
+            emit(Stage.MUXING, 100.0)
+
+    artifacts.append(
+        Artifact(name=transcript_path.name, kind="transcript", size=transcript_path.stat().st_size)
+    )
+
+    logger.info(
+        "pipeline done: input=%s cues=%d detected=%s source=%s target=%s translated=%s artifacts=%d",
+        input_path.name,
+        len(cues),
+        detected,
+        source_lang,
+        target_lang,
+        translated,
+        len(artifacts),
+    )
+    return PipelineResult(
+        artifacts=artifacts,
+        warnings=warnings,
+        detected_language=detected,
+        translated=translated,
+        llm_prompt_tokens=int(llm_usage.get("llm_prompt_tokens", 0)),
+        llm_completion_tokens=int(llm_usage.get("llm_completion_tokens", 0)),
+        llm_total_tokens=int(llm_usage.get("llm_total_tokens", 0)),
+        llm_cached_tokens=int(llm_usage.get("llm_cached_tokens", 0)),
+        llm_requests=int(llm_usage.get("llm_requests", 0)),
+        output_mode_actual=actual_mode,
+        result_size=result_size,
+        result_mtime_ns=result_mtime_ns,
+    )

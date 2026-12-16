@@ -1,0 +1,722 @@
+"""FFmpeg/FFprobe helpers.
+
+Every external command is executed with an argument list (never a shell and
+never PowerShell string interpolation), so spaces, quotes and CJK characters
+in paths are safe on Windows and Linux alike.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import shutil
+import subprocess
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from .errors import JobCancelled, PipelineError, ReplaceFallback
+from .languages import ISO639_2, SUBTITLE_TRACK_TITLES
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class SubtitleTrack:
+    index: int
+    codec: str = ""
+    language: str = ""
+    title: str = ""
+
+
+@dataclass
+class MediaInfo:
+    duration: float
+    has_video: bool
+    has_audio: bool
+    video_stream_index: int | None = None
+    audio_stream_index: int | None = None
+    video_codec: str | None = None
+    audio_codec: str | None = None
+    video_streams: int = 0
+    audio_streams: int = 0
+    subtitle_streams: int = 0
+    subtitle_tracks: list[SubtitleTrack] = field(default_factory=list)
+
+
+def _binary(name: str) -> str:
+    exe = shutil.which(name)
+    if not exe:
+        raise PipelineError(
+            f"找不到 {name}。请确认 FFmpeg 已安装并加入 PATH；Docker 镜像中已内置。"
+        )
+    return exe
+
+
+def _tail(text: str | None, limit: int = 1500) -> str:
+    value = (text or "").strip()
+    if not value:
+        return "命令未返回错误信息"
+    return value[-limit:]
+
+
+def _parse_float(value: object) -> float:
+    try:
+        result = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+    if result != result or result in (float("inf"), float("-inf")):
+        return 0.0
+    return max(0.0, result)
+
+
+def _run(cmd: list[str], error_prefix: str, timeout: float | None = None) -> subprocess.CompletedProcess:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise PipelineError(f"{error_prefix}：找不到可执行文件 {cmd[0]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise PipelineError(f"{error_prefix}：处理超时（>{timeout:.0f} 秒）") from exc
+    if proc.returncode != 0:
+        raise PipelineError(f"{error_prefix}：{_tail(proc.stderr)}")
+    return proc
+
+
+def probe_duration_seconds(path: str | Path, timeout: float = 15.0) -> float | None:
+    """Return media duration in seconds, or None when it cannot be probed.
+
+    Used for the inbox file list, so it only asks ffprobe for the container
+    duration and never raises: one unreadable file must not break the list.
+    """
+    media_path = Path(path)
+    if not media_path.is_file():
+        return None
+    try:
+        ffprobe = _binary("ffprobe")
+    except PipelineError:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.debug("duration probe failed for %s: %s", media_path, exc)
+        return None
+    if proc.returncode != 0:
+        logger.debug("duration probe failed for %s: %s", media_path, _tail(proc.stderr))
+        return None
+    for line in (proc.stdout or "").splitlines():
+        duration = _parse_float(line.strip())
+        if duration > 0:
+            return duration
+    # Some containers omit format duration; fall back to the full probe.
+    try:
+        return probe_media(media_path).duration or None
+    except Exception:  # noqa: BLE001 - listing must tolerate broken media
+        return None
+
+
+def probe_media(path: str | Path) -> MediaInfo:
+    media_path = Path(path)
+    if not media_path.is_file():
+        raise PipelineError(f"输入文件不存在：{media_path}")
+
+    ffprobe = _binary("ffprobe")
+    cmd = [
+        ffprobe,
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(media_path),
+    ]
+    proc = _run(cmd, "无法解析媒体文件", timeout=120)
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise PipelineError("无法解析媒体文件：FFprobe 返回了无效的 JSON") from exc
+
+    streams = data.get("streams") or []
+    audio_streams = [stream for stream in streams if stream.get("codec_type") == "audio"]
+    video_streams = [stream for stream in streams if stream.get("codec_type") == "video"]
+    subtitle_tracks = []
+    for stream in streams:
+        if stream.get("codec_type") != "subtitle":
+            continue
+        tags = stream.get("tags") or {}
+        # MP4/mov_text stores the track label in handler_name; MKV in title.
+        label = tags.get("title") or tags.get("handler_name") or ""
+        subtitle_tracks.append(
+            SubtitleTrack(
+                index=int(stream.get("index", 0)),
+                codec=str(stream.get("codec_name") or ""),
+                language=str(tags.get("language") or ""),
+                title=str(label),
+            )
+        )
+    audio_stream = audio_streams[0] if audio_streams else None
+    video_stream = next(
+        (
+            stream
+            for stream in video_streams
+            if not (stream.get("disposition") or {}).get("attached_pic")
+        ),
+        None,
+    )
+
+    duration = _parse_float((data.get("format") or {}).get("duration"))
+    if duration <= 0:
+        for stream in streams:
+            duration = max(duration, _parse_float(stream.get("duration")))
+
+    return MediaInfo(
+        duration=duration,
+        has_video=video_stream is not None,
+        has_audio=audio_stream is not None,
+        video_stream_index=(
+            int(video_stream["index"]) if video_stream and "index" in video_stream else None
+        ),
+        audio_stream_index=(
+            int(audio_stream["index"]) if audio_stream and "index" in audio_stream else None
+        ),
+        video_codec=video_stream.get("codec_name") if video_stream else None,
+        audio_codec=audio_stream.get("codec_name") if audio_stream else None,
+        video_streams=len(video_streams),
+        audio_streams=len(audio_streams),
+        subtitle_streams=len(subtitle_tracks),
+        subtitle_tracks=subtitle_tracks,
+    )
+
+
+def extract_audio(
+    input_path: str | Path,
+    output_wav: str | Path,
+    audio_stream_index: int | None = None,
+    duration: float | None = None,
+    progress_cb: Callable[[float], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
+) -> Path:
+    """Extract the first (or specified) audio stream to 16 kHz mono PCM WAV.
+
+    FFmpeg writes machine-readable progress to stdout.  Reporting it while the
+    process runs keeps the UI moving even when extracting a long video takes a
+    meaningful fraction of the job time.  Cancellation is checked on every
+    progress update.
+    """
+    ffmpeg = _binary("ffmpeg")
+    output_path = Path(output_wav)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    stream_map = f"0:{audio_stream_index}" if audio_stream_index is not None else "0:a:0"
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-i",
+        str(input_path),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-map",
+        stream_map,
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        str(output_path),
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+    except FileNotFoundError as exc:
+        raise PipelineError("抽取音频失败：找不到 FFmpeg") from exc
+
+    error_lines: list[str] = []
+    total = float(duration or 0.0)
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            if cancel_check is not None:
+                cancel_check()
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("out_time_us="):
+                if total > 0 and progress_cb is not None:
+                    try:
+                        seconds = float(line.split("=", 1)[1]) / 1_000_000.0
+                    except ValueError:
+                        seconds = 0.0
+                    progress_cb(max(0.0, min(1.0, seconds / total)))
+            elif line.startswith(
+                (
+                    "out_time_ms=",
+                    "out_time=",
+                    "frame=",
+                    "fps=",
+                    "stream_0_",
+                    "bitrate=",
+                    "total_size=",
+                    "packet=",
+                    "speed=",
+                    "progress=",
+                )
+            ):
+                continue
+            else:
+                error_lines.append(line)
+        returncode = proc.wait()
+    except BaseException:
+        # Includes JobCancelled and Ctrl+C; do not leave an FFmpeg child behind.
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+
+    if returncode != 0:
+        raise PipelineError(f"抽取音频失败：{_tail(chr(10).join(error_lines))}")
+    if not output_path.is_file() or output_path.stat().st_size == 0:
+        raise PipelineError("抽取音频失败：没有生成音频文件")
+    return output_path
+
+
+def _mux_command(
+    input_path: Path,
+    srt_path: Path,
+    output_path: Path,
+    video_stream_index: int | None,
+    target_lang: str,
+    video_codec: list[str],
+    audio_codec: list[str],
+) -> list[str]:
+    ffmpeg = _binary("ffmpeg")
+    video_map = f"0:{video_stream_index}" if video_stream_index is not None else "0:v:0"
+    lang_iso = ISO639_2.get(target_lang, target_lang)
+    track_title = SUBTITLE_TRACK_TITLES.get(target_lang, target_lang)
+    return [
+        ffmpeg,
+        "-y",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(input_path),
+        "-i",
+        str(srt_path),
+        "-map",
+        video_map,
+        "-map",
+        "0:a?",
+        "-map",
+        "1:0",
+        "-map_chapters",
+        "0",
+        *video_codec,
+        *audio_codec,
+        "-c:s",
+        "mov_text",
+        "-metadata:s:s:0",
+        f"language={lang_iso}",
+        "-metadata:s:s:0",
+        f"title={track_title}",
+        "-disposition:s:0",
+        "default",
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+
+
+def mux_subtitles_into_mp4(
+    input_path: str | Path,
+    srt_path: str | Path,
+    output_mp4: str | Path,
+    media: MediaInfo,
+    target_lang: str,
+) -> str:
+    """Soft-mux an SRT subtitle track into an MP4.
+
+    Returns one of "copy", "audio_reencoded" or "video_reencoded". The first
+    attempt keeps every stream as-is; later attempts only run when the input
+    container/codecs cannot be placed in MP4 without re-encoding.
+    """
+    if not media.has_video:
+        raise PipelineError("输入文件没有视频画面，无法封装 MP4")
+    input_file = Path(input_path)
+    srt_file = Path(srt_path)
+    output_file = Path(output_mp4)
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+
+    attempts: list[tuple[str, list[str], list[str], bool]] = [
+        ("copy", ["-c:v", "copy"], ["-c:a", "copy"], False),
+        ("audio_reencoded", ["-c:v", "copy"], ["-c:a", "aac", "-b:a", "192k"], True),
+        (
+            "video_reencoded",
+            ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"],
+            ["-c:a", "aac", "-b:a", "192k"],
+            True,
+        ),
+    ]
+
+    last_error = ""
+    for mode, video_args, audio_args, reencodes in attempts:
+        if output_file.exists():
+            output_file.unlink()
+        cmd = _mux_command(
+            input_file,
+            srt_file,
+            output_file,
+            media.video_stream_index,
+            target_lang,
+            video_args,
+            audio_args,
+        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except FileNotFoundError as exc:
+            raise PipelineError("封装 MP4 失败：找不到 FFmpeg") from exc
+        if proc.returncode == 0 and output_file.is_file() and output_file.stat().st_size > 0:
+            logger.info("MP4 mux mode=%s", mode)
+            return mode
+        last_error = _tail(proc.stderr)
+        logger.warning("MP4 mux mode=%s failed: %s", mode, last_error)
+        if not reencodes:
+            continue
+
+    if output_file.exists():
+        try:
+            output_file.unlink()
+        except OSError:
+            pass
+    raise PipelineError(
+        "封装 MP4 失败。请确认输入视频可以正常播放，或查看容器日志。"
+        f" FFmpeg 最后错误：{last_error}"
+    )
+
+
+# -- In-place subtitle embedding (replace output mode) ----------------------
+
+# Only containers with reliable, broadly compatible soft-subtitle support are
+# considered. Everything else falls back to a sidecar SRT next to the video.
+REPLACE_SUBTITLE_CODECS = {
+    ".mp4": "mov_text",
+    ".m4v": "mov_text",
+    ".mov": "mov_text",
+    ".mkv": "srt",
+}
+SUBTITLEDOCK_TRACK_TITLE_SUFFIX = " · SubtitleDock"
+_COPY_CHUNK = 4 * 1024 * 1024
+_MIN_FREE_MARGIN = 32 * 1024 * 1024
+
+
+def replace_subtitle_codec(input_path: str | Path) -> str | None:
+    """Return the subtitle codec for in-place embedding, or None if unsupported."""
+    return REPLACE_SUBTITLE_CODECS.get(Path(input_path).suffix.lower())
+
+
+def _subtitledock_track_indices(media: MediaInfo, target_lang: str) -> list[int]:
+    """Absolute stream indices of subtitle tracks this tool embedded earlier."""
+    lang_iso = ISO639_2.get(target_lang, target_lang).lower()
+    removed: list[int] = []
+    for track in media.subtitle_tracks:
+        if "subtitledock" not in track.title.lower():
+            continue
+        if track.language.lower() in {"", lang_iso, target_lang.lower()}:
+            removed.append(track.index)
+    return removed
+
+
+def expected_embedded_subtitle_count(media: MediaInfo, target_lang: str) -> int:
+    removed = _subtitledock_track_indices(media, target_lang)
+    return media.subtitle_streams - len(removed) + 1
+
+
+def _replace_mux_command(
+    input_path: Path,
+    srt_path: Path,
+    output_path: Path,
+    media: MediaInfo,
+    target_lang: str,
+    codec: str,
+) -> list[str]:
+    ffmpeg = _binary("ffmpeg")
+    removed = _subtitledock_track_indices(media, target_lang)
+    new_sub_index = media.subtitle_streams - len(removed)
+    lang_iso = ISO639_2.get(target_lang, target_lang)
+    track_title = SUBTITLE_TRACK_TITLES.get(target_lang, target_lang) + SUBTITLEDOCK_TRACK_TITLE_SUFFIX
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(input_path),
+        "-i",
+        str(srt_path),
+        # Preserve every original stream (video, all audio, existing subtitles,
+        # attachments, data streams and chapters), then append the new subtitle.
+        "-map",
+        "0",
+    ]
+    for index in removed:
+        cmd += ["-map", f"-0:{index}"]
+    cmd += [
+        "-map",
+        "1:0",
+        "-map_chapters",
+        "0",
+        "-c",
+        "copy",
+        f"-c:s:{new_sub_index}",
+        codec,
+        f"-metadata:s:s:{new_sub_index}",
+        f"language={lang_iso}",
+        f"-metadata:s:s:{new_sub_index}",
+        f"title={track_title}",
+        f"-metadata:s:s:{new_sub_index}",
+        f"handler_name=SubtitleDock {SUBTITLE_TRACK_TITLES.get(target_lang, target_lang)}",
+        f"-disposition:s:{new_sub_index}",
+        "default",
+    ]
+    if codec == "mov_text":
+        cmd += ["-movflags", "+faststart"]
+    cmd.append(str(output_path))
+    return cmd
+
+
+def _run_cancellable(
+    cmd: list[str], cancel_check: Callable[[], None] | None, error_prefix: str
+) -> None:
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except FileNotFoundError as exc:
+        raise ReplaceFallback(f"{error_prefix}：找不到 FFmpeg") from exc
+    stderr = ""
+    while True:
+        try:
+            _, stderr = proc.communicate(timeout=0.25)
+            break
+        except subprocess.TimeoutExpired:
+            if cancel_check is not None:
+                try:
+                    cancel_check()
+                except BaseException:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+                    raise
+    if proc.returncode != 0:
+        raise ReplaceFallback(f"{error_prefix}：{_tail(stderr)}")
+
+
+def mux_embedded_local(
+    input_path: str | Path,
+    srt_path: str | Path,
+    local_output: str | Path,
+    media: MediaInfo,
+    target_lang: str,
+    codec: str,
+    cancel_check: Callable[[], None] | None = None,
+) -> Path:
+    """Mux the subtitle into a local stream-copied file; never touches the source."""
+    input_file = Path(input_path)
+    output_file = Path(local_output)
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    if output_file.exists():
+        output_file.unlink()
+    cmd = _replace_mux_command(
+        input_file, Path(srt_path), output_file, media, target_lang, codec
+    )
+    _run_cancellable(cmd, cancel_check, "内嵌字幕封装失败")
+    if not output_file.is_file() or output_file.stat().st_size <= 0:
+        raise ReplaceFallback("内嵌字幕封装失败：没有生成有效的临时视频")
+    return output_file
+
+
+def verify_embedded_media(
+    output_path: str | Path,
+    original: MediaInfo,
+    target_lang: str,
+    expected_subtitles: int | None = None,
+) -> MediaInfo:
+    """Probe a muxed/staged file and confirm the original content is intact."""
+    path = Path(output_path)
+    try:
+        info = probe_media(path)
+    except PipelineError as exc:
+        raise ReplaceFallback(f"封装结果无法解析：{exc}") from exc
+    if not info.has_video:
+        raise ReplaceFallback("封装结果缺少视频画面")
+    if original.video_streams and info.video_streams < original.video_streams:
+        raise ReplaceFallback("封装结果丢失了原有视频流")
+    if info.audio_streams < original.audio_streams:
+        raise ReplaceFallback("封装结果丢失了原有音频流")
+    if original.duration > 0 and info.duration > 0:
+        tolerance = max(1.0, original.duration * 0.002)
+        if abs(info.duration - original.duration) > tolerance:
+            raise ReplaceFallback(
+                f"封装结果时长异常（{info.duration:.1f}s，原视频 {original.duration:.1f}s）"
+            )
+    expected = (
+        expected_subtitles
+        if expected_subtitles is not None
+        else original.subtitle_streams + 1
+    )
+    if info.subtitle_streams < expected:
+        raise ReplaceFallback("封装结果中没有找到新增的字幕轨")
+    return info
+
+
+def sha256_file(path: Path, cancel_check: Callable[[], None] | None = None) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            if cancel_check is not None:
+                cancel_check()
+            chunk = handle.read(_COPY_CHUNK)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def publish_replaced_video(
+    local_file: str | Path,
+    original_path: str | Path,
+    original_media: MediaInfo,
+    target_lang: str,
+    token: str,
+    cancel_check: Callable[[], None] | None = None,
+    progress_cb: Callable[[float], None] | None = None,
+) -> tuple[int, int | None]:
+    """Copy a locally verified video next to the original and atomically swap it.
+
+    The only temporary file written on the NAS/share is a hidden sequential
+    staging copy. If anything fails or the job is cancelled, the staging copy
+    is removed and the original file is left untouched.
+    """
+    source = Path(local_file)
+    original = Path(original_path)
+    source_size = source.stat().st_size
+    if source_size <= 0:
+        raise ReplaceFallback("本地封装文件为空")
+    parent = original.parent
+    try:
+        original_stat = original.stat()
+        original_mode = original_stat.st_mode & 0o777
+    except OSError as exc:
+        raise ReplaceFallback(f"无法读取原视频信息：{exc}") from exc
+
+    try:
+        free = shutil.disk_usage(parent).free
+    except OSError:
+        free = None
+    if free is not None and free < source_size + _MIN_FREE_MARGIN:
+        need_mb = (source_size + _MIN_FREE_MARGIN) / 1048576
+        raise ReplaceFallback(f"NAS 剩余空间不足（替换前需要约 {need_mb:.0f} MB 可用空间）")
+
+    staging = parent / f".{original.name}.subtitledock-tmp-{token}-{uuid.uuid4().hex[:6]}"
+    try:
+        source_digest = hashlib.sha256()
+        done = 0
+        with source.open("rb") as fin, staging.open("wb") as fout:
+            while True:
+                if cancel_check is not None:
+                    cancel_check()
+                chunk = fin.read(_COPY_CHUNK)
+                if not chunk:
+                    break
+                fout.write(chunk)
+                source_digest.update(chunk)
+                done += len(chunk)
+                if progress_cb is not None and source_size > 0:
+                    progress_cb(min(1.0, done / source_size))
+            fout.flush()
+            try:
+                os.fsync(fout.fileno())
+            except OSError:
+                pass
+        if staging.stat().st_size != source_size:
+            raise ReplaceFallback("暂存文件大小校验失败")
+        if sha256_file(staging, cancel_check) != source_digest.hexdigest():
+            raise ReplaceFallback("暂存文件 SHA-256 校验失败")
+        expected_subs = expected_embedded_subtitle_count(original_media, target_lang)
+        verify_embedded_media(staging, original_media, target_lang, expected_subs)
+        if cancel_check is not None:
+            cancel_check()
+        try:
+            os.replace(staging, original)
+        except OSError as exc:
+            raise ReplaceFallback(f"替换原视频失败：{exc}") from exc
+        try:
+            os.chmod(original, original_mode)
+        except OSError:
+            pass
+        try:
+            stat = original.stat()
+            return stat.st_size, stat.st_mtime_ns
+        except OSError:
+            return source_size, None
+    finally:
+        if staging.exists():
+            try:
+                staging.unlink()
+            except OSError as exc:
+                logger.warning("cannot remove staging file %s: %s", staging, exc)

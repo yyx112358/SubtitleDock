@@ -1,0 +1,12 @@
+# Pinned to versions verified together on Python 3.12 (Windows host + CUDA image).
+fastapi==0.168.0
+uvicorn==0.56.0
+python-multipart==0.0.34
+pydantic-settings==2.16.4
+httpx==0.29.0
+faster-whisper==1.2.1
+ctranslate2==4.9.3
+huggingface-hub==2.7.0
+onnxruntime==1.32.0
+av==19.1.0
+python-dotenv==1.2.4

@@ -1,0 +1,669 @@
+from __future__ import annotations
+
+import json
+import shutil
+import time
+
+from fastapi.testclient import TestClient
+
+from conftest import requires_ffmpeg
+
+from subtitledock.jobs import JobManager
+from subtitledock.schemas import Stage
+from subtitledock.types import Artifact, PipelineResult
+from subtitledock.web import create_app
+
+
+def _wait_job(client: TestClient, job_id: str, timeout: float = 6.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        response = client.get(f"/api/jobs/{job_id}")
+        assert response.status_code == 200
+        data = response.json()
+        if data["status"] in {"done", "failed", "canceled"}:
+            return data
+        time.sleep(0.02)
+    raise AssertionError("job did not finish in time")
+
+
+def _runner(input_path, params, settings, work_dir, output_dir, report, check_cancel):
+    report(
+        Stage.EXTRACTING,
+        20.0,
+        latest_source_text="live source",
+        latest_translation_text="live translation",
+        latest_start=12.5,
+        latest_end=15.0,
+    )
+    report(Stage.RENDERING, 80.0)
+    check_cancel()
+    srt = output_dir / "result.zh.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+    artifacts = [Artifact("result.zh.srt", "subtitle", srt.stat().st_size)]
+    if params.mux:
+        mp4 = output_dir / "result.zh.mp4"
+        mp4.write_bytes(b"fake-mp4-data")
+        artifacts.insert(0, Artifact("result.zh.mp4", "video", mp4.stat().st_size))
+    return PipelineResult(
+        artifacts=artifacts,
+        warnings=["提示"],
+        detected_language="zh",
+        translated=False,
+        llm_prompt_tokens=120,
+        llm_completion_tokens=30,
+        llm_total_tokens=150,
+        llm_cached_tokens=80,
+        llm_requests=2,
+    )
+
+
+def _client(settings) -> TestClient:
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager)
+    return TestClient(app)
+
+
+def test_health_root_and_upload_flow(settings):
+    settings.ensure_dirs()
+    with _client(settings) as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        data = health.json()
+        assert data["status"] == "ok"
+        assert data["llm_has_api_key"] is True
+        assert data["preview_translation"] is True
+        assert data["preview_translation_segments"] >= 1
+        assert "static" not in data
+
+        root = client.get("/")
+        assert root.status_code == 200
+        assert "SubtitleDock" in root.text
+        assert "no-store" in root.headers["cache-control"]
+        assert client.get("/static/app.js").headers["cache-control"].startswith("no-cache")
+
+        options = json.dumps({"target_lang": "zh", "source_lang": "zh", "mux": True})
+        response = client.post(
+            "/api/jobs/upload",
+            files=[("files", ("测试 视频.mp4", b"fake video bytes", "video/mp4"))],
+            data={"options": options},
+        )
+        assert response.status_code == 200, response.text
+        jobs = response.json()["jobs"]
+        assert len(jobs) == 1
+        job_id = jobs[0]["id"]
+        finished = _wait_job(client, job_id)
+        assert finished["status"] == "done", finished
+        assert finished["progress"] == 100.0
+        assert finished["params"]["target_lang"] == "zh"
+        assert finished["warnings"] == ["提示"]
+        assert finished["latest_source_text"] == "live source"
+        assert finished["latest_translation_text"] == "live translation"
+        assert finished["latest_start"] == 12.5
+        assert finished["latest_end"] == 15.0
+        assert finished["stage_started_at"]
+        assert finished["waiting_for"] is None
+        assert finished["llm_prompt_tokens"] == 120
+        assert finished["llm_completion_tokens"] == 30
+        assert finished["llm_total_tokens"] == 150
+        assert finished["llm_cached_tokens"] == 80
+        assert finished["llm_requests"] == 2
+        kinds = {artifact["kind"] for artifact in finished["artifacts"]}
+        assert kinds == {"subtitle", "video"}
+        subtitle = next(a for a in finished["artifacts"] if a["kind"] == "subtitle")
+        download = client.get(subtitle["url"])
+        assert download.status_code == 200
+        assert "你好" in download.content.decode("utf-8")
+        video = next(a for a in finished["artifacts"] if a["kind"] == "video")
+        assert client.get(video["url"]).content == b"fake-mp4-data"
+
+        listing = client.get("/api/jobs?limit=10").json()
+        assert listing[0]["id"] == job_id
+        # The uploaded source copy is removed once the job reaches a terminal
+        # state; generated artifacts stay downloadable from data/output.
+        assert not list(settings.uploads_dir.rglob("*.mp4"))
+        assert not any(settings.uploads_dir.iterdir())
+
+
+def test_upload_rejects_bad_extension_and_cleans_up(settings):
+    settings.ensure_dirs()
+    with _client(settings) as client:
+        response = client.post(
+            "/api/jobs/upload",
+            files=[("files", ("evil.exe", b"x", "application/octet-stream"))],
+            data={"options": "{}"},
+        )
+        assert response.status_code == 400
+        assert list(settings.uploads_dir.iterdir()) == []
+        assert not any(settings.uploads_dir.rglob("*.exe"))
+
+
+def test_inbox_submission_and_path_validation(settings):
+    settings.ensure_dirs()
+    sample = settings.inbox_dir / "inbox video.mp4"
+    sample.write_bytes(b"inbox video bytes")
+    with _client(settings) as client:
+        inbox = client.get("/api/inbox")
+        assert inbox.status_code == 200
+        names = [item["name"] for item in inbox.json()]
+        assert "inbox video.mp4" in names
+
+        response = client.post(
+            "/api/jobs",
+            json={
+                "filename": "inbox video.mp4",
+                "options": {"target_lang": "en", "source_lang": "zh", "mux": False},
+            },
+        )
+        assert response.status_code == 200, response.text
+        job_id = response.json()["id"]
+        finished = _wait_job(client, job_id)
+        assert finished["status"] == "done"
+        assert {a["kind"] for a in finished["artifacts"]} == {"subtitle"}
+
+        bad = client.post(
+            "/api/jobs",
+            json={"filename": "../inbox video.mp4", "options": {}},
+        )
+        assert bad.status_code == 400
+        missing = client.post(
+            "/api/jobs",
+            json={"filename": "missing.mp4", "options": {}},
+        )
+        assert missing.status_code == 404
+
+
+def test_missing_job_and_artifact_return_404(settings):
+    settings.ensure_dirs()
+    with _client(settings) as client:
+        assert client.get("/api/jobs/nope").status_code == 404
+        assert client.get("/api/jobs/nope/artifacts/whatever.srt").status_code == 404
+
+
+def test_recursive_batch_and_nested_paths(settings):
+    settings.ensure_dirs()
+    nested = settings.inbox_dir / "folder A" / "sub"
+    nested.mkdir(parents=True)
+    (nested / "video one.mp4").write_bytes(b"video")
+    (settings.inbox_dir / "folder A" / "video two.MKV").write_bytes(b"video")
+    (settings.inbox_dir / "folder A" / "notes.txt").write_text("ignore", encoding="utf-8")
+    hidden = settings.inbox_dir / ".hidden"
+    hidden.mkdir()
+    (hidden / "hidden.mp4").write_bytes(b"video")
+
+    with _client(settings) as client:
+        response = client.post(
+            "/api/jobs/batch",
+            json={
+                "options": {
+                    "target_lang": "en",
+                    "source_lang": "en",
+                    "output_mode": "sidecar",
+                    "mux": True,
+                },
+                "recursive": True,
+                "limit": 10,
+            },
+        )
+        assert response.status_code == 200, response.text
+        jobs = response.json()["jobs"]
+        names = {job["input_name"] for job in jobs}
+        assert names == {"folder A/sub/video one.mp4", "folder A/video two.MKV"}
+        for job in jobs:
+            finished = _wait_job(client, job["id"])
+            assert finished["status"] == "done"
+            assert finished["params"]["output_mode"] == "sidecar"
+
+        nested_response = client.post(
+            "/api/jobs",
+            json={
+                "filename": "folder A/sub/video one.mp4",
+                "options": {"target_lang": "en", "source_lang": "en"},
+            },
+        )
+        assert nested_response.status_code == 200, nested_response.text
+        assert nested_response.json()["input_name"] == "folder A/sub/video one.mp4"
+        assert _wait_job(client, nested_response.json()["id"])["status"] == "done"
+
+        too_many = client.post(
+            "/api/jobs/batch",
+            json={"options": {}, "recursive": True, "limit": 1},
+        )
+        assert too_many.status_code == 413
+
+
+def test_explicit_source_and_target_languages(settings):
+    settings.ensure_dirs()
+    (settings.inbox_dir / "multi.mp4").write_bytes(b"video")
+    with _client(settings) as client:
+        response = client.post(
+            "/api/jobs",
+            json={
+                "filename": "multi.mp4",
+                "options": {
+                    "source_lang": "ja",
+                    "target_lang": "ko",
+                    "mux": False,
+                },
+            },
+        )
+        assert response.status_code == 200, response.text
+        job = _wait_job(client, response.json()["id"])
+        assert job["status"] == "done"
+        assert job["params"]["source_lang"] == "ja"
+        assert job["params"]["target_lang"] == "ko"
+
+        invalid = client.post(
+            "/api/jobs",
+            json={
+                "filename": "multi.mp4",
+                "options": {"source_lang": "xx", "target_lang": "zh"},
+            },
+        )
+        assert invalid.status_code == 422
+
+
+def test_cancel_all_rejects_deleting_active_job(settings):
+    import threading
+
+    settings.ensure_dirs()
+    settings.max_concurrent_jobs = 1
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        report(Stage.TRANSCRIBING, 30.0, latest_source_text="Hello", latest_start=0.0, latest_end=1.0)
+        started.set()
+        while not release.is_set():
+            check_cancel()
+            time.sleep(0.01)
+        raise AssertionError("cancel should have been requested")
+
+    (settings.inbox_dir / "busy.mp4").write_bytes(b"x")
+    manager = JobManager(settings, runner=slow_runner)
+    app = create_app(settings=settings, manager=manager)
+    with TestClient(app) as client:
+        first = client.post(
+            "/api/jobs", json={"filename": "busy.mp4", "options": {"source_lang": "en"}}
+        )
+        assert first.status_code == 200
+        first_id = first.json()["id"]
+        assert started.wait(3.0)
+        second = client.post("/api/jobs", json={"filename": "busy.mp4", "options": {}})
+        second_id = second.json()["id"]
+
+        refused = client.delete(f"/api/jobs/{first_id}")
+        assert refused.status_code == 409
+        assert "停止" in refused.json()["detail"]
+
+        cancel_all = client.post("/api/jobs/cancel-all")
+        assert cancel_all.status_code == 200
+        body = cancel_all.json()
+        assert body["canceled"] == 2
+        assert set(body["ids"]) == {first_id, second_id}
+
+        assert _wait_job(client, first_id)["status"] == "canceled"
+        assert _wait_job(client, second_id)["status"] == "canceled"
+
+        removed = client.delete(f"/api/jobs/{second_id}")
+        assert removed.status_code == 200
+        assert client.get(f"/api/jobs/{second_id}").status_code == 404
+        assert client.delete(f"/api/jobs/{second_id}").status_code == 404
+
+
+def test_clear_failed_endpoint(settings):
+    from subtitledock.errors import PipelineError
+
+    settings.ensure_dirs()
+    (settings.inbox_dir / "bad.mp4").write_bytes(b"x")
+
+    def failing_runner(*args, **kwargs):
+        raise PipelineError("识别失败")
+
+    manager = JobManager(settings, runner=failing_runner)
+    app = create_app(settings=settings, manager=manager)
+    with TestClient(app) as client:
+        for _ in range(2):
+            response = client.post("/api/jobs", json={"filename": "bad.mp4", "options": {}})
+            assert response.status_code == 200
+            assert _wait_job(client, response.json()["id"])["status"] == "failed"
+
+        cleared = client.post("/api/jobs/clear-failed")
+        assert cleared.status_code == 200
+        assert cleared.json()["deleted"] == 2
+        assert client.get("/api/jobs").json() == []
+
+
+class _FakeMounter:
+    def __init__(self, required: bool = True):
+        self.required = required
+        self.unc = "//192.168.1.10/share/--NOT YET" if required else ""
+        self.vers = "3.0" if required else ""
+        self.mounted_state = False
+        self.calls: list[tuple] = []
+
+    def mounted(self) -> bool:
+        return self.mounted_state
+
+    def mount(self, username, password, domain="", vers=None):
+        from subtitledock.nas import NasError
+
+        self.calls.append((username, password, domain, vers))
+        if password != "good":
+            raise NasError("用户名或密码错误，或该账号没有访问该共享的权限。")
+        self.mounted_state = True
+
+
+def test_nas_login_gate_and_unlock(settings):
+    settings.ensure_dirs()
+    settings.nas_unc = "//192.168.1.10/share/--NOT YET"
+    (settings.inbox_dir / "sample.mp4").write_bytes(b"x")
+    mounter = _FakeMounter()
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager, mounter=mounter)
+    with TestClient(app) as client:
+        status = client.get("/api/nas/status").json()
+        assert status["required"] is True
+        assert status["mounted"] is False
+        assert status["unc"].startswith("//192.168.1.10")
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/").status_code == 200
+        assert client.get("/static/app.js").status_code == 200
+        assert client.get("/api/jobs").status_code == 423
+        assert client.get("/api/inbox").status_code == 423
+        blocked = client.post("/api/jobs", json={"filename": "sample.mp4", "options": {}})
+        assert blocked.status_code == 423
+        assert manager.nas_ready is False
+
+        bad = client.post("/api/nas/mount", json={"username": "alice", "password": "wrong"})
+        assert bad.status_code == 400
+        assert "用户名或密码错误" in bad.json()["detail"]
+        assert "wrong" not in bad.text
+        assert client.get("/api/jobs").status_code == 423
+        assert manager.nas_ready is False
+
+        malformed = client.post(
+            "/api/nas/mount", json={"username": 123, "password": "topsecret"}
+        )
+        assert malformed.status_code == 400
+        assert "topsecret" not in malformed.text
+
+        ok = client.post(
+            "/api/nas/mount",
+            json={"username": "alice", "password": "good", "domain": "WORKGROUP", "vers": "2.1"},
+        )
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["mounted"] is True
+        assert mounter.calls[-1] == ("alice", "good", "WORKGROUP", "2.1")
+        assert client.get("/api/nas/status").json()["mounted"] is True
+        assert manager.nas_ready is True
+        assert client.get("/api/jobs").status_code == 200
+
+        queued = client.post("/api/jobs", json={"filename": "sample.mp4", "options": {}})
+        assert queued.status_code == 200, queued.text
+        done = _wait_job(client, queued.json()["id"])
+        assert done["status"] == "done"
+
+
+def test_nas_not_configured_has_no_login_gate(settings):
+    settings.ensure_dirs()
+    settings.nas_unc = ""
+    mounter = _FakeMounter(required=False)
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager, mounter=mounter)
+    with TestClient(app) as client:
+        assert client.get("/api/nas/status").json() == {
+            "required": False,
+            "mounted": False,
+            "unc": "",
+            "vers": "",
+        }
+        assert manager.nas_ready is True
+        assert client.get("/api/jobs").status_code == 200
+        refused = client.post("/api/nas/mount", json={"username": "a", "password": "b"})
+        assert refused.status_code == 400
+        assert "未配置" in refused.json()["detail"]
+
+
+class _FakeMounter:
+    def __init__(self, required: bool = True):
+        self.required = required
+        self.unc = "//192.168.1.10/share/--NOT YET" if required else ""
+        self.vers = "3.0" if required else ""
+        self.mounted_state = False
+        self.calls: list[tuple] = []
+
+    def mounted(self) -> bool:
+        return self.mounted_state
+
+    def mount(self, username, password, domain="", vers=None):
+        from subtitledock.nas import NasError
+
+        self.calls.append((username, password, domain, vers))
+        if password != "good":
+            raise NasError("用户名或密码错误，或该账号没有访问该共享的权限。")
+        self.mounted_state = True
+
+
+def test_nas_login_gate_and_unlock(settings):
+    settings.ensure_dirs()
+    settings.nas_unc = "//192.168.1.10/share/--NOT YET"
+    (settings.inbox_dir / "sample.mp4").write_bytes(b"x")
+    mounter = _FakeMounter()
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager, mounter=mounter)
+    with TestClient(app) as client:
+        status = client.get("/api/nas/status").json()
+        assert status["required"] is True
+        assert status["mounted"] is False
+        assert status["unc"].startswith("//192.168.1.10")
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/").status_code == 200
+        assert client.get("/static/app.js").status_code == 200
+        assert client.get("/api/jobs").status_code == 423
+        assert client.get("/api/inbox").status_code == 423
+        blocked = client.post("/api/jobs", json={"filename": "sample.mp4", "options": {}})
+        assert blocked.status_code == 423
+        assert manager.nas_ready is False
+
+        bad = client.post("/api/nas/mount", json={"username": "alice", "password": "wrong"})
+        assert bad.status_code == 400
+        assert "用户名或密码错误" in bad.json()["detail"]
+        assert "wrong" not in bad.text
+        assert client.get("/api/jobs").status_code == 423
+        assert manager.nas_ready is False
+
+        malformed = client.post(
+            "/api/nas/mount", json={"username": 123, "password": "topsecret"}
+        )
+        assert malformed.status_code == 400
+        assert "topsecret" not in malformed.text
+
+        ok = client.post(
+            "/api/nas/mount",
+            json={"username": "alice", "password": "good", "domain": "WORKGROUP", "vers": "2.1"},
+        )
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["mounted"] is True
+        assert mounter.calls[-1] == ("alice", "good", "WORKGROUP", "2.1")
+        assert client.get("/api/nas/status").json()["mounted"] is True
+        assert manager.nas_ready is True
+        assert client.get("/api/jobs").status_code == 200
+
+        queued = client.post("/api/jobs", json={"filename": "sample.mp4", "options": {}})
+        assert queued.status_code == 200, queued.text
+        done = _wait_job(client, queued.json()["id"])
+        assert done["status"] == "done"
+
+
+def test_nas_not_configured_has_no_login_gate(settings):
+    settings.ensure_dirs()
+    settings.nas_unc = ""
+    mounter = _FakeMounter(required=False)
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager, mounter=mounter)
+    with TestClient(app) as client:
+        assert client.get("/api/nas/status").json() == {
+            "required": False,
+            "mounted": False,
+            "unc": "",
+            "vers": "",
+        }
+        assert manager.nas_ready is True
+        assert client.get("/api/jobs").status_code == 200
+        refused = client.post("/api/nas/mount", json={"username": "a", "password": "b"})
+        assert refused.status_code == 400
+        assert "未配置" in refused.json()["detail"]
+
+
+def test_inbox_mode_local_skips_nas_gate_even_with_nas_unc(settings):
+    settings.ensure_dirs()
+    settings.nas_unc = "//192.168.1.10/share/--NOT YET"
+    settings.inbox_mode = "local"
+    mounter = _FakeMounter(required=False)
+    manager = JobManager(settings, runner=_runner)
+    with TestClient(create_app(settings=settings, manager=manager, mounter=mounter)) as client:
+        assert manager.nas_ready is True
+        assert client.get("/api/nas/status").json()["required"] is False
+        assert client.get("/api/jobs").status_code == 200
+
+
+def test_cancel_and_delete_work_while_nas_locked(settings):
+    from subtitledock.schemas import JobParams
+
+    settings.ensure_dirs()
+    settings.nas_unc = "//192.168.1.10/share/--NOT YET"
+    (settings.inbox_dir / "sample.mp4").write_bytes(b"x")
+    mounter = _FakeMounter()
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager, mounter=mounter)
+    with TestClient(app) as client:
+        record = manager.submit(
+            JobParams(), settings.inbox_dir / "sample.mp4", "sample.mp4"
+        )
+        assert client.get(f"/api/jobs/{record.id}").status_code == 423
+        cancelled = client.post(f"/api/jobs/{record.id}/cancel")
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json()["status"] == "canceled"
+        removed = client.delete(f"/api/jobs/{record.id}")
+        assert removed.status_code == 200, removed.text
+        assert manager.nas_ready is False
+
+
+@requires_ffmpeg
+def test_inbox_lists_video_duration(settings, sample_video):
+    settings.ensure_dirs()
+    shutil.copyfile(sample_video, settings.inbox_dir / "sample video.mp4")
+    manager = JobManager(settings, runner=_runner)
+    with TestClient(create_app(settings=settings, manager=manager)) as client:
+        inbox = client.get("/api/inbox")
+        assert inbox.status_code == 200
+        data = inbox.json()
+        assert len(data) == 1
+        assert data[0]["name"] == "sample video.mp4"
+        assert data[0]["duration"] is not None
+        assert 1.5 < data[0]["duration"] < 2.5
+
+
+def test_batch_skips_processed_videos_and_can_be_forced(settings):
+    from pathlib import Path
+
+    from subtitledock.types import Artifact, PipelineResult
+
+    settings.ensure_dirs()
+    video = settings.inbox_dir / "done.mp4"
+    video.write_bytes(b"video-data")
+    calls: list[tuple[str, str]] = []
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        calls.append((Path(input_path).name, params.target_lang))
+        stem = Path(input_path).stem
+        srt = output_dir / f"{stem}.{params.target_lang}.srt"
+        srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nhello\n", encoding="utf-8")
+        sidecar = Path(input_path).parent / f"{stem}.{params.target_lang}.srt"
+        sidecar.write_text(srt.read_text(encoding="utf-8"), encoding="utf-8")
+        return PipelineResult(
+            artifacts=[Artifact(srt.name, "subtitle", srt.stat().st_size)],
+            warnings=[],
+            detected_language="en",
+            translated=False,
+            output_mode_actual="sidecar",
+        )
+
+    manager = JobManager(settings, runner=runner)
+    app = create_app(settings=settings, manager=manager)
+    options = {"target_lang": "en", "source_lang": "en", "output_mode": "sidecar"}
+    with TestClient(app) as client:
+        first = client.post("/api/jobs/batch", json={"options": options})
+        assert first.status_code == 200, first.text
+        first_data = first.json()
+        assert len(first_data["jobs"]) == 1
+        assert first_data["skipped"] == []
+        assert _wait_job(client, first_data["jobs"][0]["id"])["status"] == "done"
+        assert len(calls) == 1
+
+        second = client.post("/api/jobs/batch", json={"options": options})
+        assert second.status_code == 200, second.text
+        second_data = second.json()
+        assert second_data["jobs"] == []
+        assert second_data["skipped"] == [{"name": "done.mp4", "reason": "done"}]
+        assert len(calls) == 1
+
+        forced = client.post(
+            "/api/jobs/batch", json={"options": options, "skip_processed": False}
+        )
+        assert forced.status_code == 200, forced.text
+        forced_data = forced.json()
+        assert len(forced_data["jobs"]) == 1
+        assert forced_data["skipped"] == []
+        assert _wait_job(client, forced_data["jobs"][0]["id"])["status"] == "done"
+        assert len(calls) == 2
+
+        changed = dict(options, target_lang="ja")
+        other = client.post("/api/jobs/batch", json={"options": changed})
+        assert other.status_code == 200, other.text
+        assert len(other.json()["jobs"]) == 1
+        assert other.json()["skipped"] == []
+        assert _wait_job(client, other.json()["jobs"][0]["id"])["status"] == "done"
+        assert len(calls) == 3
+
+
+def test_uploaded_video_replaced_locally_is_kept_in_outputs(settings):
+    from pathlib import Path
+
+    from subtitledock.types import PipelineResult
+
+    settings.ensure_dirs()
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        target = Path(input_path)
+        target.write_bytes(b"replaced-upload-video")
+        stat = target.stat()
+        return PipelineResult(
+            artifacts=[],
+            warnings=[],
+            detected_language="en",
+            translated=False,
+            output_mode_actual="replace",
+            result_size=stat.st_size,
+            result_mtime_ns=stat.st_mtime_ns,
+        )
+
+    manager = JobManager(settings, runner=runner)
+    app = create_app(settings=settings, manager=manager)
+    options = json.dumps({"target_lang": "zh", "source_lang": "en", "output_mode": "replace"})
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/jobs/upload",
+            files=[("files", ("uploaded.mp4", b"original", "video/mp4"))],
+            data={"options": options},
+        )
+        assert response.status_code == 200, response.text
+        job_id = response.json()["jobs"][0]["id"]
+        finished = _wait_job(client, job_id)
+        assert finished["status"] == "done", finished
+        assert finished["output_mode_actual"] == "replace"
+        video = next(a for a in finished["artifacts"] if a["kind"] == "video")
+        download = client.get(video["url"])
+        assert download.status_code == 200
+        assert download.content == b"replaced-upload-video"
+        assert not list(settings.uploads_dir.rglob("*.mp4"))

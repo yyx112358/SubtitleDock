@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "subtitledock"
+version = "0.1.0"
+description = "Self-hosted subtitle dock for NAS/batch workflows: Whisper ASR + LLM translation + bilingual SRT + safe in-place subtitle embedding"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi==0.168.0",
+  "uvicorn==0.56.0",
+  "python-multipart==0.0.34",
+  "pydantic-settings==2.16.4",
+  "httpx==0.29.0",
+  "faster-whisper==1.2.1",
+  "ctranslate2==4.9.3",
+  "huggingface-hub==2.7.0",
+  "onnxruntime==1.32.0",
+  "av==19.1.0",
+  "python-dotenv==1.2.4",
+]
+
+[project.scripts]
+subtitledock = "subtitledock.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["subtitledock*"]
+
+[tool.setuptools.package-data]
+subtitledock = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

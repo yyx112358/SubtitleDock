@@ -1,0 +1,395 @@
+# SubtitleDock · 字幕坞
+
+**自托管的批量视频字幕处理服务**：本地 Whisper 语音识别 + OpenAI 兼容 LLM 翻译 + 双语字幕 + 安全内嵌替换原视频。  
+面向 NAS / 长期批量任务 / 无人值守场景设计，单容器、无 Redis、无前端构建链。
+
+**English**: SubtitleDock is a self-hosted subtitle pipeline for NAS and batch workloads. It combines faster-whisper ASR, OpenAI-compatible LLM translation, bilingual SRT output, resumable jobs, duplicate-aware batch submission, and a crash-safe "embed and atomically replace original video" mode that falls back to sidecar SRT.
+
+> 当前版本：`0.1.0` · 许可证：[MIT](LICENSE)
+
+---
+
+## 功能亮点
+
+- **10 种语言**：简体中文、English、日本語、한국어、Español、Français、Deutsch、Русский、Português、Italiano；源语言支持自动检测或显式指定。
+- **本地语音识别**：faster-whisper（CTranslate2），支持 GPU（CUDA 12 / cuDNN 9）和 CPU；可按任务覆盖 VAD、beam、阈值、词级时间戳等高级识别参数。
+- **LLM 翻译**：任意 OpenAI 兼容接口（DeepSeek、OpenAI、Ollama 等）；带术语表与前文上下文；严格校验 JSON、失败重试、断点续跑；默认关闭思考模式以节省 Token 和时间。
+- **双语字幕**：原文在上、译文在下，各最多 2 行（共最多 4 行），可逐任务开关。
+- **实时预览**：识别过程中按批翻译草稿并滚动展示原文/译文与时间戳；可逐任务关闭，识别结束后仍会全文正式翻译。
+- **三种输出方式**：
+  1. `sidecar`：只把 SRT 写到原视频同目录（不复制视频）；
+  2. `mp4`：在任务输出目录生成带软字幕的新 MP4；
+  3. `replace`：**内嵌字幕并原子替换原视频**；失败或容器不支持时自动回退为外挂 SRT，原视频不受影响。
+- **可靠的替换原文件**：本地封装 → ffprobe 校验 → 顺序复制到同目录隐藏暂存 → 大小 + SHA-256 + 流信息校验 → 原子重命名；替换前检查剩余空间，失败/取消会清理暂存。
+- **NAS 登录页挂载**：通过 SMB/CIFS 直接在容器内挂载 NAS；密码只在内存中用于当次挂载，不写入数据库、`.env`、Docker 配置、日志或宿主机文件。
+- **批量与去重**：递归扫描文件夹提交视频；默认跳过已成功处理且文件/参数未变化的视频，可强制重跑。
+- **持久化队列与续跑**：SQLite 保存任务、进度、Token 与输出；容器重启后自动重新入队并从 ASR/翻译检查点继续。
+- **并发可控**：多个任务可同时存在，但提取音频、语音识别、翻译、字幕封装四个重阶段各自同一时间只执行一个任务；GPU 推理全局串行。
+- **轻量 Web 界面**：任务进度、原文/译文滚动（10 秒无滚动自动回底）、浮动字幕预览（复制/下载）、页面内确认弹窗。
+- **Windows 辅助脚本**：`scripts/start.cmd`、`batch-and-shutdown.cmd` 等可一键启动与批处理后关机；Linux/macOS 直接使用 Docker Compose。
+
+---
+
+## 架构
+
+```text
+浏览器 / HTTP API / CLI
+          │
+          ▼
+FastAPI + 静态前端（无前端构建）
+          │  任务写入 SQLite（data/jobs.sqlite3），进入进程内队列
+          ▼
+JobManager Worker（默认 4 个线程）
+          │  阶段单飞锁：extracting / transcribing / translating / muxing
+          ▼
+探测媒体 → FFmpeg 抽 16k 音频 → faster-whisper 识别 → 字幕切分 → LLM 翻译 → SRT / 封装
+          │
+          ├── data/work/<job>   临时文件与断点检查点（结束清理）
+          ├── data/output/<job> 生成的 SRT / MP4 / transcript JSON
+          └── 原视频目录         sidecar SRT 或内嵌替换后的原视频
+```
+
+更详细的设计说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+---
+
+## 环境要求
+
+- **Docker**：Docker Desktop（Windows 使用 WSL2 后端）或 Docker Engine + Compose。
+- **GPU（推荐）**：NVIDIA GPU，显存 8GB 起（`large-v3` / `int8_float16`）；需要宿主机 NVIDIA 驱动支持 CUDA 12。
+  - 无 GPU 时设置 `ASR_DEVICE=cpu`、`ASR_COMPUTE_TYPE=int8`，可使用较小模型（如 `small`/`medium`）但速度较慢。
+- **模型**：首次使用会自动下载 Whisper 权重到 `models/`（`large-v3` 约 3GB）。
+- **翻译**：能访问所配置的 OpenAI 兼容接口（如 `https://api.deepseek.com/v1`）。
+- **NAS（可选）**：支持 SMB/CIFS 的 NAS；容器内挂载需要 `privileged: true`（`docker-compose.yml` 已配置）。
+
+> Linux 服务器也可以直接运行 `python -m subtitledock.cli`，但需要自行准备 FFmpeg、CUDA/cuDNN 9 与 Python 3.11+ 依赖。
+
+---
+
+## 快速开始（Docker）
+
+### 1. 克隆并配置
+
+```bash
+git clone git@github.com:yyx112358/SubtitleDock.git subtitledock
+cd subtitledock
+cp .env.example .env          # Windows: copy .env.example .env
+```
+
+编辑 `.env`，至少填写：
+
+```dotenv
+LLM_BASE_URL=https://api.deepseek.com/v1
+LLM_API_KEY=你的密钥
+LLM_MODEL=deepseek-flash
+```
+
+中国大陆网络可按 `.env.example` 注释启用镜像源（Docker 镜像 / apt / PyPI / Hugging Face）。
+
+### 2. 启动
+
+Windows：
+
+```bat
+scripts\start.cmd
+```
+
+Linux / macOS：
+
+```bash
+docker compose up -d --build
+```
+
+启动后访问 **http://127.0.0.1:8000**。
+
+常用脚本（Windows）：
+
+```bat
+scripts\start.cmd                 :: 构建并启动
+scripts\logs.cmd                  :: 查看日志
+scripts\stop.cmd                  :: 停止
+scripts\doctor.cmd                :: 检查 FFmpeg、GPU、依赖
+scripts\download-model.cmd        :: 预下载默认 Whisper 模型
+```
+
+### 3. 收件箱模式：本机文件夹或 NAS
+
+`.env` 中的 `INBOX_MODE` 控制 `/inbox` 的来源：
+
+| 模式 | 行为 |
+|---|---|
+| `auto`（默认） | 配置了 `NAS_UNC` 就显示 NAS 登录页；否则直接使用 `INBOX_HOST_PATH` 本机目录 |
+| `local` | 始终使用本机 `INBOX_HOST_PATH`，不需要密码 |
+| `nas` | 始终要求 NAS 登录并挂载 `NAS_UNC` |
+
+⚠️ Docker Desktop 的 WSL2 容器不能直接读取 Windows 映射的网络盘（如 `Z:`），会看到空目录；NAS 需要在容器内用 SMB 直接挂载。
+
+Windows 启动时可临时覆盖：
+
+```bat
+scripts\start.cmd --inbox local
+scripts\start.cmd --inbox local --inbox-path D:/Videos
+scripts\start.cmd --inbox nas
+```
+
+#### NAS 登录页（不保存密码）
+
+在 `.env` 中只填写路径和协议版本，**不要写账号密码**：
+
+```dotenv
+NAS_UNC=//192.168.1.10/share/videos
+NAS_VERS=3.0
+```
+
+重新创建容器后，页面先显示 NAS 登录页：
+
+1. 输入 NAS 用户名、密码（可选域和 SMB 版本）；
+2. 后端把凭据写入 `/dev/shm` 的 `0600` 临时文件（内存盘，不落盘）；
+3. 执行 `mount -t cifs` 挂载到 `/inbox`；
+4. 立即删除临时文件；密码只在该请求内存中存在，不进入数据库、日志、环境变量或宿主机文件；
+5. 挂载成功后唤醒任务 worker 并进入主界面；容器重启后需要重新登录一次，刷新页面不需要。
+
+挂载失败会停留在登录页并显示原因（密码错误、SMB 版本不支持等）。建议在 NAS 上创建仅对该目录有读写权限的专用账号。
+
+> 提醒：修改 `.env` 中的 `NAS_UNC` 或 `INBOX_MODE` 后，需要重新运行 `scripts\start.cmd` 或 `docker compose up -d --force-recreate` 才会生效。
+
+### 4. 首次模型下载（可选）
+
+容器首次识别时会自动下载模型；也可以提前执行：
+
+```bat
+scripts\download-model.cmd large-v3
+```
+
+Linux：
+
+```bash
+docker compose run --rm --no-deps app python -m subtitledock.cli download-models large-v3
+```
+
+---
+
+## 输出方式与可靠性
+
+### `sidecar`：仅字幕 SRT（同目录）
+
+- 在 `data/output/<任务ID>/` 生成 SRT 与 transcript JSON；
+- 同时在原视频同目录写入 `<原文件名>.<语言>.srt`；
+- 不复制原视频、不生成新视频，最省空间。
+
+### `mp4`：生成新 MP4 + SRT
+
+- 在任务输出目录生成带 `mov_text` 软字幕轨的新 MP4；
+- 默认流复制；原编码不兼容 MP4 时自动回退重编码音频/视频（会有警告）。
+
+### `replace`：内嵌字幕并替换原视频（推荐整理 NAS 时使用）
+
+支持容器与字幕编码：
+
+| 容器 | 字幕编码 | 结果 |
+|---|---|---|
+| MP4 / MOV / M4V | `mov_text` | 内嵌并原子替换原视频 |
+| MKV | SRT (`subrip`) | 内嵌并原子替换原视频 |
+| AVI / WMV / FLV / WebM / TS 等 | 不支持通用软字幕 | 自动回退为外挂 SRT，原视频不动 |
+| 支持但封装/校验/空间/替换失败 | — | 自动回退为外挂 SRT，原视频不动 |
+
+可靠性流程：
+
+1. **FFmpeg 只在本地临时目录运行**：从 `/inbox` 读取原视频，输出写入本地 `data/work/<任务ID>/`，不在 NAS 上跑封装，避免随机 IO 和额外磨损；
+2. **只做流复制**，不重编码，保留原画质、音轨、已有字幕轨、附件和章节；仅新增一条字幕轨；
+3. **本地 ffprobe 校验**：视频流/音轨数量未减少、时长基本一致、新增字幕轨存在、文件非空；
+4. **检查 NAS 剩余空间**：需要约等于新文件大小的空间；不足则回退外挂 SRT；
+5. **顺序复制到原视频同目录的隐藏暂存文件**（`.<原名>.subtitledock-tmp-...`），同时计算 SHA-256；
+6. 校验暂存文件大小、SHA-256 和 ffprobe 流信息；
+7. **原子重命名**覆盖原视频；
+8. 成功后删除暂存文件，不在视频旁留下 SRT；失败、取消、断电时原视频保持完整，残留暂存会被清理。
+
+补充：
+
+- 强制重新处理同一视频时，会识别并移除之前由本工具添加的同语言 `SubtitleDock` 字幕轨，避免叠加重复字幕轨；
+- 浏览器上传的视频走 `replace` 模式时，替换后的文件会移动到任务输出目录供下载，不会被上传副本清理逻辑误删；
+- 字幕轨标题形如 `日本語 · SubtitleDock`；MP4 的 `handler_name` 为 `SubtitleDock <语言>`。
+
+---
+
+## 批量处理与跳过已处理
+
+网页“本地视频文件夹（免上传）”区域：
+
+- 点击 **批量处理全部** 会递归扫描 `/inbox` 下的所有视频并提交；
+- **跳过已处理**（默认勾选）：自动跳过已成功处理且文件/参数未变化的视频；取消勾选可强制全部重跑。
+
+跳过判定记录在 SQLite 中，依据：
+
+- 视频路径；
+- 原文件大小与修改时间（`replace` 模式使用替换后的文件指纹）；
+- 目标语言、源语言、模型、输出模式、双语、术语表、VAD/ASR 参数；
+- 结果仍有效：`sidecar`/回退模式要求 SRT 仍存在；`mp4` 要求产物仍在；`replace` 要求当前文件指纹等于替换后的记录；
+- 同路径、同参数正在排队/运行的任务也会跳过，避免重复提交；
+- 失败、取消、产物丢失或原视频被改动都不会跳过。
+
+命令行批处理（Windows）：
+
+```bat
+scripts\batch-and-shutdown.cmd --target zh --source auto --output-mode sidecar
+scripts\batch-and-shutdown.cmd --target ja --source auto --output-mode replace
+scripts\batch-and-shutdown.cmd --target zh --source ja --output-mode replace --force
+```
+
+参数：
+
+- `--output-mode sidecar|mp4|replace`（默认 `sidecar`）
+- `--force`：忽略已处理记录，强制重跑
+- `--dry-run --yes`：先跑通流程但不真正关机
+- `--limit N`、`--no-recursive`、`--bilingual`、`--glossary-file`
+- 存在失败/取消任务时默认不关机；`--shutdown-on-failure` 可强制关机
+
+Linux 可直接调用 API 或使用 `docker compose exec` 运行 CLI。
+
+---
+
+## 配置项（常用）
+
+完整模板与说明见 [.env.example](.env.example)。
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `INBOX_MODE` | `auto` | `auto` / `local` / `nas` |
+| `INBOX_HOST_PATH` | `./inbox` | 本机视频目录，映射到容器 `/inbox` |
+| `NAS_UNC` | 空 | SMB 路径，如 `//192.168.1.10/share/videos`；设置后显示 NAS 登录页 |
+| `NAS_VERS` | `3.0` | SMB 协议版本，可尝试 `2.1` / `3.1.1` |
+| `LLM_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容接口地址 |
+| `LLM_API_KEY` | 空 | API Key；本地 LLM 可留空 |
+| `LLM_MODEL` | `deepseek-flash` | 翻译模型 |
+| `LLM_BATCH_CUES` / `LLM_BATCH_CHARS` | `30` / `3000` | 每批字幕条数 / 字符上限 |
+| `LLM_THINKING` | `false` | 是否允许模型思考；`false` 会发送 `thinking: {"type":"disabled"}`，不支持时自动降级 |
+| `PREVIEW_TRANSLATION` | `true` | 识别中是否启用草稿预览翻译 |
+| `PREVIEW_TRANSLATION_SEGMENTS` | `20` | 每累计多少段识别原文触发一次预览翻译 |
+| `ASR_MODEL` | `large-v3` | Whisper 模型（也可用 `large-v3-turbo` / `medium` / `small`） |
+| `ASR_DEVICE` | `auto` | `auto` / `cuda` / `cpu` |
+| `ASR_COMPUTE_TYPE` | `auto` | GPU 默认 `int8_float16`，CPU 默认 `int8` |
+| `ASR_BEAM_SIZE` | `5` | 解码 beam 大小 |
+| `ASR_VAD_FILTER` | `false` | 是否跳过静音段；背景音乐下可能漏词 |
+| `MAX_CONCURRENT_JOBS` | `4` | 任务 worker 数；每个重阶段仍单任务执行 |
+| `MAX_UPLOAD_MB` | `4096` | 浏览器上传大小上限 |
+
+高级 ASR 阈值等其余选项见 `.env.example` 与网页“高级识别参数”折叠面板。
+
+---
+
+## 实时预览、Token 与 ETA
+
+- **识别中预览翻译**：默认每识别 20 段调用一次 LLM，以纯文本块输入/输出（无逐条 JSON/id），按该批原文起止时间显示；识别结束后仍全文正式翻译，不采用草稿。可在网页按任务关闭，减少 Token 和识别停顿。
+- **默认关闭思考模式**：实测 `deepseek-flash` 默认思考会让输出 Token 放大约 15 倍、耗时约 4 倍；`LLM_THINKING=false` 使字幕翻译更省更快，服务端不支持 `thinking` 字段时会自动去掉并重试。
+- **Token 统计**：任务卡显示输入/输出/合计/缓存命中/请求次数，断点续跑累计；兼容 DeepSeek 与 OpenAI 缓存字段。
+- **ETA**：每个任务/阶段保留最近约 30 秒采样，用最小二乘回归估算速率，避免 Whisper 分段突发输出导致剩余时间乱跳；识别阶段直接使用已识别音频位置/总时长。
+- **滚动展示**：原文与译文各自使用独立时间轴，避免译文重复；鼠标滚轮可回看历史，停止滚动 10 秒自动回底。
+
+---
+
+## 直接运行 CLI / 本地开发
+
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate    Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
+```
+
+需要本机已安装 FFmpeg 与 ffprobe；GPU 运行需 CUDA 12 + cuDNN 9 运行库。
+
+```bash
+python -m subtitledock.cli doctor
+python -m subtitledock.cli serve
+python -m subtitledock.cli make input.mp4 --target zh
+python -m subtitledock.cli make input.mp4 --target zh --sidecar
+```
+
+`make` 支持多个输入文件；查看帮助：
+
+```bash
+python -m subtitledock.cli make --help
+```
+
+### 测试
+
+```bash
+pytest
+node --check subtitledock/static/app.js
+```
+
+测试覆盖识别回调、翻译批次/失败降级、字幕切分与双语输出、任务存储/续跑、批量去重、替换原视频成功与回退、暂存校验失败/取消保护、NAS 登录门禁与 API。无 FFmpeg 的环境会自动跳过对应集成用例。
+
+---
+
+## HTTP API 摘要
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/api/health` | 健康检查、ASR/LLM 配置摘要 |
+| `GET` | `/api/nas/status` | NAS 是否需要登录、是否已挂载 |
+| `POST` | `/api/nas/mount` | 提交 NAS 用户名/密码并挂载（密码不回显） |
+| `GET` | `/api/inbox` | 列出 `/inbox` 视频（大小、时长、修改时间） |
+| `POST` | `/api/jobs` | 提交 `/inbox` 中的单个视频 |
+| `POST` | `/api/jobs/batch` | 批量提交（`skip_processed` 默认 `true`；返回 `jobs` + `skipped`） |
+| `POST` | `/api/jobs/upload` | 浏览器上传视频（适合小文件） |
+| `GET` | `/api/jobs?limit=N` | 任务列表 |
+| `GET` | `/api/jobs/{id}` | 单个任务详情 |
+| `POST` | `/api/jobs/{id}/cancel` | 取消任务 |
+| `POST` | `/api/jobs/cancel-all` | 全部停止 |
+| `POST` | `/api/jobs/clear-failed` | 清空失败任务 |
+| `DELETE` | `/api/jobs/{id}` | 删除终态任务及其临时输出 |
+| `GET` | `/api/jobs/{id}/artifacts/{name}` | 下载产物 |
+
+`JobParams` 主要字段：
+
+```json
+{
+  "target_lang": "zh",
+  "source_lang": "auto",
+  "model": null,
+  "output_mode": "replace",
+  "bilingual": false,
+  "preview_translation": true,
+  "glossary": "原文=译文"
+}
+```
+
+`output_mode`：`sidecar` | `mp4` | `replace`（不填时按 `mux` 兼容）。
+
+> 服务默认只监听 `127.0.0.1:8000`，没有用户登录/鉴权。不要直接暴露到公网；局域网共享请自行加反向代理和认证。
+
+---
+
+## 安全模型
+
+- 只把字幕文本发送给翻译服务；视频和音频在本地处理。
+- `.env` 已被 `.gitignore` 忽略；请勿提交 API Key。
+- NAS 密码不落盘：登录页提交后仅用于本次 `mount.cifs`，通过 `/dev/shm` 临时文件传递并立即删除。
+- `NAS_UNC` 启用时容器需要 `privileged: true`（仅用于内核挂载）；如不需要 NAS，可将 `INBOX_MODE=local` 并移除 privileges。
+- 本项目按 MIT 许可证提供，不附带任何担保；请自行评估数据备份与访问控制。
+
+发现安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要公开提交包含密钥或敏感路径的 Issue。
+
+---
+
+## 已知限制
+
+- 只支持 10 种目标语言；自动语种检测在开头无对白或混合语言时仍可能误判，建议内容语言明确时固定源语言。
+- 无说话人分离、配音/TTS、视频下载、硬字幕烧录、在线字幕编辑器。
+- `replace` 模式只对 MP4/MOV/M4V/MKV 做软字幕内嵌；替换过程会在原视频同目录临时占用接近原视频大小的空间。
+- 软字幕是否显示取决于播放器；推荐 VLC / PotPlayer / mpv，并手动选择字幕轨。
+- 翻译质量取决于所选 LLM；术语表只是提示而非强制词典。
+- 仅支持单用户使用，未内置鉴权；请保持监听 `127.0.0.1` 或置于可信反向代理之后。
+- 原生 Windows 独立程序尚未提供，目前以 Docker 为主。
+
+---
+
+## 参与贡献
+
+欢迎 Issue 和 Pull Request！请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
+
+## 许可证
+
+[MIT](LICENSE) © 2026 SubtitleDock contributors
+
+第三方组件：faster-whisper / CTranslate2（MIT）、FFmpeg（构建时从系统安装）、FastAPI（MIT）、Uvicorn（BSD）、httpx（BSD）等；使用与再分发时请同时遵守各自许可证。NVIDIA CUDA 基础镜像及运行库遵循 NVIDIA 的许可条款。
