@@ -905,12 +905,9 @@ function renderJobs(jobs) {
     list.append(el("div", "empty-state", "还没有任务。"));
     return;
   }
-  const queued = jobs
-    .filter((job) => job.status === "queued")
-    .sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")));
-  const ranks = new Map(queued.map((job, index) => [job.id, index + 1]));
   for (const job of jobs) {
-    list.append(renderJob(job, ranks.get(job.id) || null));
+    const rank = job.status === "queued" ? job.queue_position || null : null;
+    list.append(renderJob(job, rank));
   }
 }
 
@@ -1300,6 +1297,7 @@ function jobStructureKey(job) {
     job.id,
     job.status,
     job.stage,
+    job.queue_position,
     job.detected_language,
     job.translated,
     job.error,
@@ -1458,6 +1456,17 @@ function renderJob(job, queueRank) {
   }
 
   const actions = el("div", "job-actions");
+  if (job.status === "queued") {
+    const promote = el("button", "small", "移到队列顶部");
+    promote.type = "button";
+    promote.disabled = job.queue_position === 1;
+    promote.title =
+      job.queue_position === 1
+        ? "已在候选队列顶部"
+        : "把这个任务移到候选队列最前面，优先处理";
+    promote.addEventListener("click", () => moveJobToTop(job, promote));
+    actions.append(promote);
+  }
   if (job.status === "queued" || job.status === "running") {
     const cancel = el("button", "small danger", "取消");
     cancel.type = "button";
@@ -1614,6 +1623,22 @@ async function refreshJobs() {
     }
   } finally {
     refreshingJobs = false;
+  }
+}
+
+async function moveJobToTop(job, button) {
+  button.disabled = true;
+  button.textContent = "移动中…";
+  try {
+    await apiFetch(`/api/jobs/${encodeURIComponent(job.id)}/move-to-top`, {
+      method: "POST",
+    });
+    showToast(`已移到队列顶部：${job.input_name}`, "success");
+    await refreshJobs();
+  } catch (err) {
+    showToast(err.message);
+    button.disabled = false;
+    button.textContent = "移到队列顶部";
   }
 }
 

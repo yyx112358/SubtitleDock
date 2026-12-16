@@ -32,6 +32,7 @@ from .schemas import (
     InboxFile,
     JobOut,
     JobParams,
+    JobStatus,
     JobUpdateRequest,
     SkippedFile,
     SubmitRequest,
@@ -60,7 +61,7 @@ def _validation_message(exc: ValidationError) -> str:
     return "；".join(messages) or "参数无效"
 
 
-def to_job_out(record: JobRecord) -> JobOut:
+def to_job_out(record: JobRecord, queue_position: int | None = None) -> JobOut:
     artifacts = [
         ArtifactOut(
             name=artifact.name,
@@ -76,6 +77,7 @@ def to_job_out(record: JobRecord) -> JobOut:
         status=record.status,
         stage=record.stage,
         progress=round(record.progress, 2),
+        queue_position=queue_position,
         input_name=record.input_name,
         params=record.params,
         error=record.error,
@@ -138,6 +140,14 @@ def create_app(
     app.state.manager = manager
     app.state.mounter = mounter
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    def job_out(record: JobRecord) -> JobOut:
+        position = (
+            manager.queue_position(record.id)
+            if record.status == JobStatus.QUEUED
+            else None
+        )
+        return to_job_out(record, queue_position=position)
 
     nas_open_paths = {"/api/health", "/api/nas/status", "/api/nas/mount"}
     duration_cache: dict[str, tuple[int, float, float | None]] = {}
@@ -473,7 +483,7 @@ def create_app(
     def submit_inbox(req: SubmitRequest) -> JobOut:
         path, relative = resolve_inbox_path(req.filename)
         record = manager.submit(req.options, path, relative)
-        return to_job_out(record)
+        return job_out(record)
 
     @app.post("/api/jobs/batch", response_model=BatchResponse)
     def submit_batch(req: BatchRequest) -> BatchResponse:
@@ -506,7 +516,7 @@ def create_app(
             if record is None:
                 skipped.append(SkippedFile(name=relative, reason=reason or "done"))
             else:
-                jobs.append(to_job_out(record))
+                jobs.append(job_out(record))
         return BatchResponse(jobs=jobs, skipped=skipped)
 
     @app.post("/api/jobs/upload", response_model=UploadResponse)
@@ -561,7 +571,7 @@ def create_app(
 
             # Ownership of the successfully saved files is transferred to jobs.
             keep_files = True
-            jobs = [to_job_out(manager.submit(params, path, original)) for path, original in saved]
+            jobs = [job_out(manager.submit(params, path, original)) for path, original in saved]
             return UploadResponse(jobs=jobs)
         finally:
             if not keep_files:
@@ -570,7 +580,31 @@ def create_app(
 
     @app.get("/api/jobs", response_model=list[JobOut])
     def list_jobs(limit: int = Query(default=50, ge=1, le=5000)) -> list[JobOut]:
-        return [to_job_out(record) for record in manager.store.list(limit=limit)]
+        # Display order: running jobs first, then waiting jobs in queue order,
+        # then finished jobs newest first. Active jobs are always included even
+        # if they fall outside the newest ``limit`` records.
+        active = manager.store.active_records()
+        positions = manager.queue_positions()
+        active_ids = {record.id for record in active}
+        active.sort(
+            key=lambda record: (
+                0 if record.status == JobStatus.RUNNING else 1,
+                positions.get(record.id, 10**9)
+                if record.status == JobStatus.QUEUED
+                else 0,
+            )
+        )
+        active = active[:limit]
+        remaining = max(0, limit - len(active))
+        records = list(active)
+        if remaining:
+            for record in manager.store.list(limit=limit + len(active_ids)):
+                if record.id in active_ids:
+                    continue
+                records.append(record)
+                if len(records) >= limit:
+                    break
+        return [job_out(record) for record in records]
 
     @app.post("/api/jobs/cancel-all")
     def cancel_all_jobs() -> dict:
@@ -590,14 +624,14 @@ def create_app(
         record = manager.store.get(job_id)
         if record is None:
             raise HTTPException(status_code=404, detail="任务不存在")
-        return to_job_out(record)
+        return job_out(record)
 
     @app.patch("/api/jobs/{job_id}", response_model=JobOut)
     def update_job(job_id: str, req: JobUpdateRequest) -> JobOut:
         record, action = manager.update_params(job_id, req.options)
         if record is None or action == "missing":
             raise HTTPException(status_code=404, detail="任务不存在")
-        return to_job_out(record)
+        return job_out(record)
 
     @app.delete("/api/jobs/{job_id}")
     def delete_job(job_id: str) -> dict:
@@ -609,12 +643,22 @@ def create_app(
             raise HTTPException(status_code=404, detail="任务不存在")
         return {"deleted": job_id}
 
+    @app.post("/api/jobs/{job_id}/move-to-top", response_model=JobOut)
+    def move_job_to_top(job_id: str) -> JobOut:
+        try:
+            record = manager.move_to_top(job_id)
+        except JobActiveError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if record is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return job_out(record)
+
     @app.post("/api/jobs/{job_id}/cancel", response_model=JobOut)
     def cancel_job(job_id: str) -> JobOut:
         record = manager.cancel(job_id)
         if record is None:
             raise HTTPException(status_code=404, detail="任务不存在")
-        return to_job_out(record)
+        return job_out(record)
 
     @app.get("/api/jobs/{job_id}/artifacts/{name}")
     def download_artifact(job_id: str, name: str) -> FileResponse:

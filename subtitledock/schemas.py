@@ -153,6 +153,8 @@ class JobOut(BaseModel):
     status: JobStatus
     stage: Stage
     progress: float
+    # 1-based position among waiting jobs; None unless currently queued.
+    queue_position: int | None = None
     input_name: str
     params: JobParams
     error: str | None = None

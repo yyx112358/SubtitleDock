@@ -9,6 +9,7 @@ import queue
 import shutil
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import closing
 from dataclasses import dataclass, field, asdict
@@ -465,6 +466,16 @@ class JobStore:
                 ).fetchall()
         return {str(row["input_path"]) for row in rows}
 
+    def active_records(self) -> list[JobRecord]:
+        """All queued or running jobs, newest first."""
+        with self._lock:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    "SELECT * FROM jobs WHERE status IN (?, ?) ORDER BY rowid DESC",
+                    (JobStatus.RUNNING.value, JobStatus.QUEUED.value),
+                ).fetchall()
+        return [self._row_to_record(row) for row in rows]
+
     def delete(self, job_id: str) -> bool:
         with self._lock:
             with closing(self._connect()) as conn:
@@ -505,8 +516,76 @@ class JobStore:
         return cursor.rowcount
 
 
+class _JobQueue:
+    """Thread-safe FIFO queue that supports promoting a waiting job to the front."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._items: list[str] = []
+        self._unfinished = 0
+
+    def put(self, item: str) -> None:
+        with self._cond:
+            if item not in self._items:
+                self._items.append(item)
+                self._unfinished += 1
+                self._cond.notify()
+
+    def get(self, timeout: float | None = None) -> str:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._cond:
+            while not self._items:
+                if deadline is None:
+                    self._cond.wait()
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise queue.Empty
+                self._cond.wait(remaining)
+            return self._items.pop(0)
+
+    def task_done(self) -> None:
+        with self._cond:
+            if self._unfinished > 0:
+                self._unfinished -= 1
+
+    def discard(self, item: str) -> bool:
+        """Remove a waiting item that will never be processed (e.g. canceled)."""
+        with self._cond:
+            try:
+                self._items.remove(item)
+            except ValueError:
+                return False
+            if self._unfinished > 0:
+                self._unfinished -= 1
+            return True
+
+    def promote(self, item: str) -> bool:
+        """Move a waiting item to the front; False when it is not waiting."""
+        with self._cond:
+            try:
+                index = self._items.index(item)
+            except ValueError:
+                return False
+            if index > 0:
+                self._items.insert(0, self._items.pop(index))
+                self._cond.notify()
+            return True
+
+    def position(self, item: str) -> int | None:
+        with self._cond:
+            try:
+                return self._items.index(item) + 1
+            except ValueError:
+                return None
+
+    def positions(self) -> dict[str, int]:
+        with self._cond:
+            return {item: index + 1 for index, item in enumerate(self._items)}
+
+
 class JobManager:
-    """Queue jobs and process them one at a time in a background thread."""
+    """Queue jobs and process them in background worker threads."""
 
     def __init__(
         self,
@@ -517,7 +596,7 @@ class JobManager:
         self.settings = settings
         self.store = store or JobStore(settings.db_path)
         self.runner = runner or run_pipeline
-        self._queue: queue.Queue[str] = queue.Queue()
+        self._queue: _JobQueue = _JobQueue()
         self._events: dict[str, threading.Event] = {}
         self._restart_flags: set[str] = set()
         self._state_lock = threading.RLock()
@@ -717,6 +796,7 @@ class JobManager:
                 self._events[job_id] = event
             event.set()
             if record.status == JobStatus.QUEUED:
+                self._queue.discard(job_id)
                 self.store.update(
                     job_id,
                     status=JobStatus.CANCELED,
@@ -756,6 +836,25 @@ class JobManager:
     def clear_failed(self) -> int:
         """Delete all failed job records and their generated files."""
         return self._clear_status(JobStatus.FAILED)
+
+    def queue_position(self, job_id: str) -> int | None:
+        """1-based position among waiting jobs, or None if not waiting."""
+        return self._queue.position(job_id)
+
+    def queue_positions(self) -> dict[str, int]:
+        return self._queue.positions()
+
+    def move_to_top(self, job_id: str) -> JobRecord | None:
+        """Promote a queued job so it is picked up next by a worker."""
+        with self._state_lock:
+            record = self.store.get(job_id)
+            if record is None:
+                return None
+            if record.status != JobStatus.QUEUED:
+                raise JobActiveError("只有排队中的任务可以移到候选队列顶部。")
+            if not self._queue.promote(job_id):
+                raise JobActiveError("任务正在开始执行，无法移到队列顶部。")
+            return self.store.get(job_id)
 
     def clear_canceled(self) -> int:
         """Delete all canceled job records and their temporary outputs."""

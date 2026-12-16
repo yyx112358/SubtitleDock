@@ -361,6 +361,89 @@ def test_inbox_hides_active_jobs_until_they_leave_the_queue(settings):
         assert remaining == {"first.mp4", "second.mp4"}
 
 
+def test_running_job_first_and_queued_job_can_move_to_top(settings):
+    import threading
+
+    settings.ensure_dirs()
+    settings.max_concurrent_jobs = 1
+    started = threading.Event()
+    release = threading.Event()
+    starts: list[str] = []
+
+    def slow_runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        starts.append(input_path.name)
+        report(Stage.TRANSCRIBING, 30.0)
+        started.set()
+        while not release.is_set():
+            check_cancel()
+            time.sleep(0.01)
+        raise AssertionError("cancel should have been requested")
+
+    for name in ("a.mp4", "b.mp4", "c.mp4"):
+        (settings.inbox_dir / name).write_bytes(name.encode())
+    manager = JobManager(settings, runner=slow_runner)
+    app = create_app(settings=settings, manager=manager)
+    with TestClient(app) as client:
+        first = client.post("/api/jobs", json={"filename": "a.mp4", "options": {}})
+        assert first.status_code == 200, first.text
+        first_id = first.json()["id"]
+        assert started.wait(3.0)
+
+        second_id = client.post(
+            "/api/jobs", json={"filename": "b.mp4", "options": {}}
+        ).json()["id"]
+        third_id = client.post(
+            "/api/jobs", json={"filename": "c.mp4", "options": {}}
+        ).json()["id"]
+
+        jobs = client.get("/api/jobs").json()
+        assert [job["id"] for job in jobs] == [first_id, second_id, third_id]
+        assert jobs[0]["status"] == "running"
+        assert jobs[0]["queue_position"] is None
+        assert [job["queue_position"] for job in jobs[1:]] == [1, 2]
+
+        moved = client.post(f"/api/jobs/{third_id}/move-to-top")
+        assert moved.status_code == 200, moved.text
+        assert moved.json()["queue_position"] == 1
+        jobs = client.get("/api/jobs").json()
+        assert [job["id"] for job in jobs] == [first_id, third_id, second_id]
+        assert [job["queue_position"] for job in jobs[1:]] == [1, 2]
+
+        again = client.post(f"/api/jobs/{third_id}/move-to-top")
+        assert again.status_code == 200
+        assert again.json()["queue_position"] == 1
+        assert client.post(f"/api/jobs/{first_id}/move-to-top").status_code == 409
+        assert client.post("/api/jobs/missing/move-to-top").status_code == 404
+
+        # Cancel the running job: the promoted job must be picked up next.
+        assert client.post(f"/api/jobs/{first_id}/cancel").status_code == 200
+        assert _wait_job(client, first_id)["status"] == "canceled"
+        deadline = time.time() + 4.0
+        while time.time() < deadline and (len(starts) < 2 or starts[-1] != "c.mp4"):
+            time.sleep(0.02)
+        assert starts == ["a.mp4", "c.mp4"]
+        jobs = client.get("/api/jobs").json()
+        assert [(job["id"], job["status"]) for job in jobs] == [
+            (third_id, "running"),
+            (second_id, "queued"),
+            (first_id, "canceled"),
+        ]
+        assert jobs[1]["queue_position"] == 1
+        assert jobs[2]["queue_position"] is None
+
+        # Canceled queued jobs disappear from waiting positions immediately.
+        assert client.post(f"/api/jobs/{second_id}/cancel").status_code == 200
+        jobs = client.get("/api/jobs").json()
+        assert [(job["id"], job["queue_position"]) for job in jobs] == [
+            (third_id, None),
+            (second_id, None),
+            (first_id, None),
+        ]
+
+        assert client.post("/api/jobs/cancel-all").status_code == 200
+        assert _wait_job(client, third_id)["status"] == "canceled"
+
+
 def test_clear_failed_endpoint(settings):
     from subtitledock.errors import PipelineError
 

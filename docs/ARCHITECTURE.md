@@ -21,6 +21,7 @@ run_pipeline：
 ## 2. 任务生命周期与并发
 
 - `jobs` 表保存状态、阶段、进度、参数、错误/警告、产物、最新原文/译文、Token、时间戳、来源指纹与替换结果指纹。
+- 进程内队列为可提升优先级的 FIFO（`_JobQueue`）：`POST /api/jobs/{id}/move-to-top` 将排队中的任务移到队首，下一个空闲 worker 优先取走；取消排队任务时同步从队列移除。`/api/jobs` 按“运行中 → 排队（按真实队列顺序，附 `queue_position`）→ 终态最新在前”排序，并保证活动任务不受 `limit` 截断影响。
 - 服务启动时把上次残留的 `running` 任务改回 `queued`（`requeue_interrupted`），保留 `data/work/<job>/` 检查点。
 - 四个重阶段分别有全局 `threading.Lock`：`extracting`、`transcribing`、`translating`、`muxing`。同一阶段同时只执行一个任务；等待时任务卡显示 `waiting_for`。不同阶段可重叠执行。
 - GPU 推理另有全局 `_inference_slot` 信号量串行执行。
