@@ -12,6 +12,7 @@ from subtitledock.errors import ReplaceFallback
 from subtitledock.media import (
     EmbedSubtitleTrack,
     extract_audio,
+    find_existing_target_subtitles,
     mux_subtitles_into_mp4,
     probe_media,
     publish_replaced_video,
@@ -71,6 +72,50 @@ def test_probe_extract_and_soft_mux(sample_video, tmp_path):
     assert len(subtitles) == 1
     assert subtitles[0]["codec_name"] == "mov_text"
     assert subtitles[0].get("tags", {}).get("language") == "zho"
+
+    # Real ffprobe detection of the embedded target-language track.
+    found = find_existing_target_subtitles(output, "zh")
+    assert any("内嵌字幕轨" in item and "简体中文" in item for item in found)
+    assert find_existing_target_subtitles(output, "ja") == []
+
+
+def test_existing_target_subtitles_detects_sidecar_and_embedded(tmp_path):
+    from subtitledock.languages import language_tag_matches, language_title_matches
+    from subtitledock.media import (
+        MediaInfo,
+        SubtitleTrack,
+        find_existing_target_subtitles,
+    )
+
+    assert language_tag_matches("zh-CN", "zh")
+    assert language_tag_matches("zh_Hans", "zh")
+    assert language_tag_matches("chi", "zh")
+    assert language_tag_matches("zho", "zh")
+    assert not language_tag_matches("eng", "zh")
+    assert language_title_matches("SubtitleDock 简体中文", "zh")
+    assert language_title_matches("Chinese (Simplified)", "zh")
+    assert language_title_matches("English SDH", "en")
+
+    video = tmp_path / "Movie.mp4"
+    video.write_bytes(b"fake")
+    assert find_existing_target_subtitles(video, "zh") == []
+    sidecar = tmp_path / "Movie.chs.srt"
+    sidecar.write_text("1\n", encoding="utf-8")
+    found = find_existing_target_subtitles(video, "zh")
+    assert any("Movie.chs.srt" in item for item in found)
+    assert find_existing_target_subtitles(video, "ja") == []
+    sidecar.unlink()
+
+    media = MediaInfo(
+        duration=1.0,
+        has_video=True,
+        has_audio=True,
+        subtitle_streams=1,
+        subtitle_tracks=[SubtitleTrack(1, "mov_text", "jpn", "日本語")],
+    )
+    found = find_existing_target_subtitles(video, "ja", media=media)
+    assert any("内嵌字幕轨" in item and "日本語" in item for item in found)
+    assert find_existing_target_subtitles(video, "zh", media=media) == []
 
 
 def test_probe_missing_file_raises():

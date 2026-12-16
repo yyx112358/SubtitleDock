@@ -43,6 +43,21 @@ def test_parse_translation_payload_accepts_object_fence_and_array():
     assert parse_translation_payload('["Hi"]', 1) == ["Hi"]
 
 
+def test_parse_translation_payload_tolerates_fences_prose_and_raw_newlines():
+    assert parse_translation_payload(
+        'Here is the result:\n```json\n{"translations": ["你好", "世界",],}\n```\nDone.',
+        2,
+    ) == ["你好", "世界"]
+    # Trailing prose with braces must not break extraction.
+    assert parse_translation_payload(
+        'Sure:\n{"translations": ["Hi"]}\nNote: {not json}', 1
+    ) == ["Hi"]
+    # Raw newlines inside a JSON string are accepted and normalized.
+    assert parse_translation_payload('{"translations": ["你好\n世界"]}', 1) == [
+        "你好 世界"
+    ]
+
+
 def test_parse_translation_payload_rejects_wrong_count_and_empty():
     with pytest.raises(ResponseFormatError):
         parse_translation_payload('{"translations":["a"]}', 2)
@@ -129,6 +144,41 @@ def test_translate_retries_invalid_json(settings):
     )
     assert calls == 2
     assert result[0].text == "好"
+
+
+def test_translate_splits_batch_when_json_stays_invalid(settings):
+    settings = settings.model_copy(
+        update={
+            "llm_batch_cues": 2,
+            "llm_batch_chars": 1000,
+            "llm_fit_overlong": False,
+            "llm_json_mode": False,
+            "llm_max_retries": 1,
+        }
+    )
+    calls: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        items = _subtitle_texts(_user_text(request))
+        calls.append(items)
+        if len(items) > 1:
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": "not json"}}]}
+            )
+        return _content({"translations": ["T" + items[0]]})
+
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    result = translator.translate(
+        [Cue(0.0, 1.0, "one"), Cue(1.0, 2.0, "two")],
+        source_lang="en",
+        target_lang="zh",
+        glossary="",
+        max_chars=20,
+        progress_cb=lambda _: None,
+        cancel_check=lambda: None,
+    )
+    assert [cue.text for cue in result] == ["Tone", "Ttwo"]
+    assert calls == [["one", "two"], ["one"], ["two"]]
 
 
 def test_translate_retries_http_5xx_then_succeeds(settings):

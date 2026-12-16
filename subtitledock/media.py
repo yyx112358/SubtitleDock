@@ -19,7 +19,13 @@ from pathlib import Path
 from typing import Callable
 
 from .errors import JobCancelled, PipelineError, ReplaceFallback
-from .languages import ISO639_2, base_language
+from .files import safe_output_stem
+from .languages import (
+    ISO639_2,
+    base_language,
+    language_tag_matches,
+    language_title_matches,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +233,130 @@ def probe_media(path: str | Path) -> MediaInfo:
         subtitle_streams=len(subtitle_tracks),
         subtitle_tracks=subtitle_tracks,
     )
+
+
+SUBTITLE_FILE_EXTENSIONS = {".srt", ".vtt", ".ass", ".ssa", ".sub"}
+
+
+def probe_subtitle_tracks(
+    path: str | Path, timeout: float = 12.0
+) -> list[SubtitleTrack]:
+    """Read embedded subtitle stream metadata; returns [] on any failure."""
+    media_path = Path(path)
+    if not media_path.is_file():
+        return []
+    try:
+        ffprobe = _binary("ffprobe")
+    except PipelineError:
+        return []
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "s",
+                "-show_entries",
+                "stream=index,codec_name:stream_tags=language,title,handler_name",
+                "-of",
+                "json",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.debug("subtitle probe failed for %s: %s", media_path, exc)
+        return []
+    if proc.returncode != 0:
+        logger.debug("subtitle probe failed for %s: %s", media_path, _tail(proc.stderr))
+        return []
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return []
+    tracks: list[SubtitleTrack] = []
+    for stream in data.get("streams") or []:
+        tags = stream.get("tags") or {}
+        label = tags.get("title") or tags.get("handler_name") or ""
+        tracks.append(
+            SubtitleTrack(
+                index=int(stream.get("index", 0)),
+                codec=str(stream.get("codec_name") or ""),
+                language=str(tags.get("language") or ""),
+                title=str(label),
+            )
+        )
+    return tracks
+
+
+def find_existing_target_subtitles(
+    input_path: str | Path,
+    target_lang: str,
+    *,
+    media: MediaInfo | None = None,
+    sibling_names: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> list[str]:
+    """Describe target-language subtitles already present next to/inside a video.
+
+    Checks sibling subtitle files first (cheap, skips ffprobe when found), then
+    embedded subtitle tracks. Never raises: detection failures simply mean no
+    existing subtitle was found and normal processing can continue.
+    """
+    path = Path(input_path)
+    target = base_language(target_lang)
+    if not target:
+        return []
+
+    found: list[str] = []
+    stems = {path.stem.lower(), safe_output_stem(path.name).lower()}
+    names = sibling_names
+    if names is None:
+        try:
+            names = [entry.name for entry in path.parent.iterdir()]
+        except OSError:
+            names = []
+    for name in names:
+        lower = name.lower()
+        ext = os.path.splitext(lower)[1]
+        if ext not in SUBTITLE_FILE_EXTENSIONS:
+            continue
+        base_name = lower[: -len(ext)]
+        for stem in stems:
+            if not stem:
+                continue
+            prefix = f"{stem}."
+            if not base_name.startswith(prefix):
+                continue
+            tag = base_name[len(prefix) :].split(".", 1)[0]
+            if language_tag_matches(tag, target):
+                found.append(f"同目录字幕：{name}")
+                break
+    if found:
+        return found
+
+    try:
+        tracks = media.subtitle_tracks if media is not None else probe_subtitle_tracks(path)
+    except Exception:  # noqa: BLE001 - detection must never block submission
+        tracks = []
+    for track in tracks:
+        if language_tag_matches(track.language, target) or language_title_matches(
+            track.title, target
+        ):
+            label = " ".join(
+                part
+                for part in (
+                    track.title.strip(),
+                    f"[{track.language}]" if track.language else "",
+                )
+                if part
+            )
+            found.append(f"内嵌字幕轨：{label or '未标注语言'}")
+    return found
 
 
 def extract_audio(

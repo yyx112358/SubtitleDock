@@ -230,7 +230,8 @@ docker compose run --rm --no-deps app python -m subtitledock.cli download-models
 网页“本地视频文件夹（免上传）”区域：
 
 - 点击 **批量处理全部** 会递归扫描 `/inbox` 下的所有视频并提交；
-- **跳过已处理**（默认勾选）：自动跳过已成功处理且文件/参数未变化的视频；取消勾选可强制全部重跑；
+- **跳过已处理**（默认勾选）：自动跳过已成功处理且文件/参数未变化的视频；取消勾选可忽略历史记录强制重跑；
+- **跳过已有目标语言字幕**：同目录已有目标语言外挂字幕（如 `video.zh.srt`、`video.zh-CN.srt`、`video.chs.srt`）或视频内已有目标语言软字幕轨时，单任务/批量/上传都会先跳过或返回冲突提示，只有用户显式确认后才重新处理；批量接口用 `skipped[].reason="existing"` 标出，传入 `confirm_existing: true` 可强制处理；
 - 列表会自动隐藏当前有**排队或运行中**任务的视频：点“直接处理”或批量提交后候选文件立即消失；任务完成、失败、取消或被删除（离开队列）后会重新显示；浏览器上传的视频不受影响。
 
 跳过判定记录在 SQLite 中，依据：
@@ -258,7 +259,7 @@ scripts\batch-and-shutdown.cmd --target zh --source ja --output-mode replace --f
 参数：
 
 - `--output-mode sidecar|mp4|replace`（默认 `sidecar`）
-- `--force`：忽略已处理记录，强制重跑
+- `--force`：忽略已处理记录，强制重跑；`--confirm-existing`：即使已有目标语言字幕也重新处理
 - `--dry-run --yes`：先跑通流程但不真正关机
 - `--limit N`、`--no-recursive`、`--glossary-file`
 - 存在失败/取消任务时默认不关机；`--shutdown-on-failure` 可强制关机
@@ -350,9 +351,9 @@ node --check subtitledock/static/app.js
 | `GET` | `/api/nas/dirs?path=` | 列出共享内子文件夹（供网页选择收件箱） |
 | `POST` | `/api/nas/inbox` | 选择并保存共享内的收件箱子路径（不涉及凭据） |
 | `GET` | `/api/inbox` | 列出当前收件箱视频（大小、时长、修改时间；隐藏排队/运行中的任务） |
-| `POST` | `/api/jobs` | 提交收件箱中的单个视频 |
-| `POST` | `/api/jobs/batch` | 批量提交（`skip_processed` 默认 `true`；返回 `jobs` + `skipped`） |
-| `POST` | `/api/jobs/upload` | 浏览器上传视频（适合小文件） |
+| `POST` | `/api/jobs` | 提交收件箱中的单个视频（已有目标语言字幕时返回 409 `existing_subtitle`，加 `confirm_existing: true` 强制处理） |
+| `POST` | `/api/jobs/batch` | 批量提交（`skip_processed` 默认 `true`；已有目标字幕的视频记为 `reason="existing"`，`confirm_existing: true` 强制处理；返回 `jobs` + `skipped`） |
+| `POST` | `/api/jobs/upload` | 浏览器上传视频（适合小文件；支持 `confirm_existing` 表单字段） |
 | `GET` | `/api/jobs?limit=N` | 任务列表（运行中置顶 → 排队中按队列顺序 → 终态最新在前；含 `queue_position`） |
 | `GET` | `/api/jobs/{id}` | 单个任务详情 |
 | `PATCH` | `/api/jobs/{id}` | 修改单个任务选项（运行中会重启受影响阶段，终态任务重新入队） |

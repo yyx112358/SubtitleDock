@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 # Target languages supported by the UI, CLI and API. Whisper also accepts many
 # other source languages for auto-detection; these are the ones with complete
 # labels, prompts, styles and ISO metadata.
@@ -112,6 +114,63 @@ ISO639_2 = {
     "it": "ita",
 }
 SUBTITLE_TRACK_TITLES = dict(LANGUAGE_LABELS)
+
+LANGUAGE_ENGLISH_NAMES = {
+    "zh": "chinese",
+    "en": "english",
+    "ja": "japanese",
+    "ko": "korean",
+    "es": "spanish",
+    "fr": "french",
+    "de": "german",
+    "ru": "russian",
+    "pt": "portuguese",
+    "it": "italian",
+}
+
+_LANGUAGE_CODE_ALIASES = {
+    "zh": {"zh", "zho", "chi", "chs", "cht"},
+    "en": {"en", "eng"},
+    "ja": {"ja", "jpn", "jp"},
+    "ko": {"ko", "kor"},
+    "es": {"es", "spa"},
+    "fr": {"fr", "fra", "fre"},
+    "de": {"de", "deu", "ger"},
+    "ru": {"ru", "rus"},
+    "pt": {"pt", "por"},
+    "it": {"it", "ita"},
+}
+
+
+def language_tag_matches(tag: str | None, target: str | None) -> bool:
+    """Whether a subtitle code (``zh-CN``, ``chi``, ``zho``...) means ``target``."""
+    base = base_language(target)
+    normalized = (tag or "").strip().lower().replace("_", "-")
+    if not base or not normalized:
+        return False
+    aliases = _LANGUAGE_CODE_ALIASES.get(
+        base, {base, ISO639_2.get(base, base).lower()}
+    )
+    if normalized in aliases:
+        return True
+    return normalized.split("-", 1)[0] in aliases
+
+
+def language_title_matches(text: str | None, target: str | None) -> bool:
+    """Whether a free-form track title/name mentions ``target`` language."""
+    base = base_language(target)
+    raw = (text or "").strip().lower()
+    if not base or not raw:
+        return False
+    label = LANGUAGE_LABELS.get(base, "").lower()
+    if label and label in raw:
+        return True
+    english = LANGUAGE_ENGLISH_NAMES.get(base, "")
+    if english and english in raw:
+        return True
+    aliases = _LANGUAGE_CODE_ALIASES.get(base, {base})
+    tokens = [token for token in re.split(r"[^a-z0-9]+", raw) if token]
+    return any(token in aliases for token in tokens)
 
 _CJK_BASE_LANGUAGES = {"zh", "ja", "ko"}
 

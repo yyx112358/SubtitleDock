@@ -127,6 +127,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="忽略已处理记录，强制重新处理全部匹配的视频",
     )
+    parser.add_argument(
+        "--confirm-existing",
+        action="store_true",
+        help="即使视频同目录或视频内已有目标语言字幕，也重新处理（默认跳过）",
+    )
     parser.add_argument("--limit", type=int, default=5000, help="最多提交多少个视频")
     parser.add_argument("--no-recursive", action="store_true", help="只处理顶层目录，不递归子目录")
     parser.add_argument("--glossary", default="", help="术语表文本，每行 source=target")
@@ -218,12 +223,22 @@ def main(argv: list[str] | None = None) -> int:
                 "recursive": not args.no_recursive,
                 "limit": args.limit,
                 "skip_processed": not args.force,
+                "confirm_existing": args.confirm_existing,
             }
             result = api("POST", "/api/jobs/batch", payload, timeout=300.0)
             jobs = result.get("jobs", [])
             skipped = result.get("skipped", [])
             if skipped:
-                print(f"已跳过 {len(skipped)} 个已处理或进行中的视频。")
+                existing_skipped = sum(
+                    1 for item in skipped if item.get("reason") == "existing"
+                )
+                extra = (
+                    f"（其中已有目标语言字幕 {existing_skipped} 个，"
+                    "可加 --confirm-existing 强制处理）"
+                    if existing_skipped
+                    else ""
+                )
+                print(f"已跳过 {len(skipped)} 个已处理、进行中或已有目标语言字幕的视频{extra}。")
             if not jobs:
                 print("没有需要新提交的任务，不执行关机。")
                 return 0

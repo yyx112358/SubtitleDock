@@ -21,6 +21,7 @@ from typing import Callable
 from .config import Settings
 from .errors import JobActiveError, JobCancelled, JobRestart, SubtitleDockError
 from .files import safe_output_stem
+from .media import find_existing_target_subtitles
 from .nas import is_cifs_mounted
 from .pipeline import run_pipeline
 from .schemas import (
@@ -859,19 +860,64 @@ class JobManager:
         input_name: str,
         *,
         skip_processed: bool = True,
+        confirm_existing: bool = False,
+        existing: list[str] | None = None,
+        sibling_names: list[str] | tuple[str, ...] | set[str] | None = None,
     ) -> tuple[JobRecord | None, str | None]:
-        """Submit a job unless the same video/options is active or already done."""
+        """Submit a job unless the same video/options is active or already done.
+
+        Videos that already have a target-language subtitle next to them or
+        embedded in the container are skipped (reason ``existing``) unless
+        ``confirm_existing`` is set.
+        """
+        resolved = Path(input_path).resolve()
+        try:
+            stat = resolved.stat()
+        except OSError:
+            stat = None
+        precomputed_existing = existing
+        if (
+            not confirm_existing
+            and precomputed_existing is None
+            and stat is not None
+        ):
+            precomputed_existing = self.existing_subtitles(
+                resolved,
+                params.target_lang,
+                sibling_names=sibling_names,
+            )
         with self._state_lock:
-            resolved = Path(input_path).resolve()
-            try:
-                stat = resolved.stat()
-            except OSError:
-                stat = None
             if skip_processed and stat is not None:
                 reason = self._skip_reason_locked(resolved, params, stat)
                 if reason is not None:
                     return None, reason
+            if not confirm_existing:
+                current = (
+                    precomputed_existing
+                    if precomputed_existing is not None
+                    else self.existing_subtitles(
+                        resolved,
+                        params.target_lang,
+                        sibling_names=sibling_names,
+                    )
+                )
+                if current:
+                    return None, "existing"
             return self._submit_locked(params, resolved, input_name), None
+
+    def existing_subtitles(
+        self,
+        input_path: str | Path,
+        target_lang: str,
+        *,
+        sibling_names: list[str] | tuple[str, ...] | set[str] | None = None,
+    ) -> list[str]:
+        """Human-readable list of target-language subtitles already present."""
+        return find_existing_target_subtitles(
+            input_path,
+            target_lang,
+            sibling_names=sibling_names,
+        )
 
     def cancel(self, job_id: str) -> JobRecord | None:
         upload_path: str | None = None

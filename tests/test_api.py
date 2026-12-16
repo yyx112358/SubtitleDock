@@ -775,6 +775,15 @@ def test_batch_skips_processed_videos_and_can_be_forced(settings):
         )
         assert forced.status_code == 200, forced.text
         forced_data = forced.json()
+        assert forced_data["jobs"] == []
+        assert forced_data["skipped"] == [{"name": "done.mp4", "reason": "existing"}]
+
+        forced = client.post(
+            "/api/jobs/batch",
+            json={"options": options, "skip_processed": False, "confirm_existing": True},
+        )
+        assert forced.status_code == 200, forced.text
+        forced_data = forced.json()
         assert len(forced_data["jobs"]) == 1
         assert forced_data["skipped"] == []
         assert _wait_job(client, forced_data["jobs"][0]["id"])["status"] == "done"
@@ -787,6 +796,123 @@ def test_batch_skips_processed_videos_and_can_be_forced(settings):
         assert other.json()["skipped"] == []
         assert _wait_job(client, other.json()["jobs"][0]["id"])["status"] == "done"
         assert len(calls) == 3
+
+
+def test_single_submit_skips_existing_target_subtitle_until_confirmed(settings):
+    settings.ensure_dirs()
+    video = settings.inbox_dir / "existing.mp4"
+    video.write_bytes(b"video")
+    (settings.inbox_dir / "existing.zh.srt").write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8"
+    )
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager)
+    with TestClient(app) as client:
+        blocked = client.post(
+            "/api/jobs",
+            json={
+                "filename": "existing.mp4",
+                "options": {"target_lang": "zh", "source_lang": "en"},
+            },
+        )
+        assert blocked.status_code == 409
+        body = blocked.json()
+        assert body["code"] == "existing_subtitle"
+        assert "existing.zh.srt" in body["detail"]
+        assert client.get("/api/jobs").json() == []
+
+        # A different target language is not blocked by the zh sidecar.
+        other = client.post(
+            "/api/jobs",
+            json={
+                "filename": "existing.mp4",
+                "options": {"target_lang": "ja", "source_lang": "en"},
+            },
+        )
+        assert other.status_code == 200, other.text
+        assert _wait_job(client, other.json()["id"])["status"] == "done"
+
+        accepted = client.post(
+            "/api/jobs",
+            json={
+                "filename": "existing.mp4",
+                "options": {"target_lang": "zh", "source_lang": "en"},
+                "confirm_existing": True,
+            },
+        )
+        assert accepted.status_code == 200, accepted.text
+        assert _wait_job(client, accepted.json()["id"])["status"] == "done"
+
+
+@requires_ffmpeg
+def test_upload_embedded_target_subtitle_requires_confirmation(
+    settings, sample_video, tmp_path
+):
+    from subtitledock.media import EmbedSubtitleTrack, mux_subtitles_into_mp4, probe_media
+
+    settings.ensure_dirs()
+    srt = tmp_path / "embedded.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+    embedded = tmp_path / "embedded.mp4"
+    info = probe_media(sample_video)
+    mux_subtitles_into_mp4(
+        sample_video,
+        [EmbedSubtitleTrack(srt, "zh", "translation", "译文 · 简体中文", True)],
+        embedded,
+        info,
+    )
+    payload = embedded.read_bytes()
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager)
+    options = json.dumps({"target_lang": "zh", "source_lang": "en"})
+    with TestClient(app) as client:
+        blocked = client.post(
+            "/api/jobs/upload",
+            files=[("files", ("embedded.mp4", payload, "video/mp4"))],
+            data={"options": options},
+        )
+        assert blocked.status_code == 409
+        body = blocked.json()
+        assert body["code"] == "existing_subtitle"
+        assert "内嵌字幕轨" in body["detail"]
+        assert not list(settings.uploads_dir.rglob("*.mp4"))
+
+        accepted = client.post(
+            "/api/jobs/upload",
+            files=[("files", ("embedded.mp4", payload, "video/mp4"))],
+            data={"options": options, "confirm_existing": "true"},
+        )
+        assert accepted.status_code == 200, accepted.text
+        job_id = accepted.json()["jobs"][0]["id"]
+        assert _wait_job(client, job_id)["status"] == "done"
+
+
+def test_batch_skips_existing_target_subtitles_until_confirmed(settings):
+    settings.ensure_dirs()
+    (settings.inbox_dir / "with-sub.mp4").write_bytes(b"a")
+    (settings.inbox_dir / "with-sub.zh.srt").write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8"
+    )
+    (settings.inbox_dir / "fresh.mp4").write_bytes(b"b")
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager)
+    options = {"target_lang": "zh", "source_lang": "en"}
+    with TestClient(app) as client:
+        first = client.post("/api/jobs/batch", json={"options": options})
+        assert first.status_code == 200, first.text
+        data = first.json()
+        assert [job["input_name"] for job in data["jobs"]] == ["fresh.mp4"]
+        assert data["skipped"] == [{"name": "with-sub.mp4", "reason": "existing"}]
+        assert _wait_job(client, data["jobs"][0]["id"])["status"] == "done"
+
+        second = client.post(
+            "/api/jobs/batch", json={"options": options, "confirm_existing": True}
+        )
+        assert second.status_code == 200, second.text
+        data2 = second.json()
+        assert [job["input_name"] for job in data2["jobs"]] == ["with-sub.mp4"]
+        assert data2["skipped"] == [{"name": "fresh.mp4", "reason": "done"}]
+        assert _wait_job(client, data2["jobs"][0]["id"])["status"] == "done"
 
 
 def test_uploaded_video_replaced_locally_is_kept_in_outputs(settings):

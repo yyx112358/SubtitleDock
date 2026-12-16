@@ -118,6 +118,9 @@ class JobParams(BaseModel):
 class SubmitRequest(BaseModel):
     filename: str = Field(min_length=1, max_length=1024)
     options: JobParams = Field(default_factory=JobParams)
+    # Process even when a target-language subtitle already exists next to the
+    # video or as an embedded track.
+    confirm_existing: bool = False
 
 
 class JobUpdateRequest(BaseModel):
@@ -131,6 +134,8 @@ class BatchRequest(BaseModel):
     # Skip videos already processed with the same options and an unchanged
     # source file (or an unchanged replaced result file).
     skip_processed: bool = True
+    # Process videos that already have a target-language subtitle.
+    confirm_existing: bool = False
 
 
 class InboxFile(BaseModel):
@@ -192,7 +197,7 @@ class UploadResponse(BaseModel):
 
 class SkippedFile(BaseModel):
     name: str
-    reason: Literal["done", "active"]
+    reason: Literal["done", "active", "existing"]
 
 
 class BatchResponse(BaseModel):

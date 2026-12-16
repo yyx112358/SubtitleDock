@@ -33,15 +33,48 @@ class ResponseFormatError(Exception):
     """The LLM response did not match the requested subtitle JSON schema."""
 
 
+def _strip_trailing_commas(text: str) -> str:
+    """Remove commas before a closing brace/bracket outside JSON strings."""
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    for index, char in enumerate(text):
+        if in_string:
+            out.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            continue
+        if char == ",":
+            rest = text[index + 1 :]
+            stripped = rest.lstrip()
+            if stripped and stripped[0] in "}]":
+                continue
+        out.append(char)
+    return "".join(out)
+
+
 def _extract_json(content: str) -> object:
-    text = (content or "").strip()
+    text = (content or "").lstrip("\ufeff").strip()
     if not text:
         raise ResponseFormatError("返回内容为空")
 
-    candidates = [text]
+    candidates: list[str] = [text]
+    # Fenced blocks may appear after explanatory text or contain the whole JSON.
+    for match in re.finditer(r"```[A-Za-z0-9_-]*\s*(.*?)```", text, re.S):
+        block = match.group(1).strip()
+        if block:
+            candidates.append(block)
     fenced = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", text)
     if fenced != text:
-        candidates.insert(0, re.sub(r"\s*```$", "", fenced).strip())
+        candidates.append(re.sub(r"\s*```$", "", fenced).strip())
     for opener, closer in (("{", "}"), ("[", "]")):
         start = text.find(opener)
         end = text.rfind(closer)
@@ -51,10 +84,25 @@ def _extract_json(content: str) -> object:
     for candidate in candidates:
         if not candidate.strip():
             continue
+        for variant in (candidate, _strip_trailing_commas(candidate)):
+            try:
+                # strict=False tolerates raw newlines/tabs inside strings,
+                # which some models emit despite JSON mode.
+                return json.loads(variant, strict=False)
+            except json.JSONDecodeError:
+                continue
+
+    # Fall back to decoding the first complete JSON value embedded in prose.
+    decoder = json.JSONDecoder(strict=False)
+    for index, char in enumerate(text):
+        if char not in "{[":
+            continue
         try:
-            return json.loads(candidate)
+            value, _ = decoder.raw_decode(text, index)
         except json.JSONDecodeError:
             continue
+        if isinstance(value, (dict, list)):
+            return value
     raise ResponseFormatError("不是有效的 JSON")
 
 
@@ -273,6 +321,11 @@ class LLMTranslator:
             choices = data.get("choices") if isinstance(data, dict) else None
             if not choices:
                 raise TranslationError("LLM 响应中缺少 choices")
+            if isinstance(choices[0], dict) and choices[0].get("finish_reason") == "length":
+                logger.warning(
+                    "LLM response hit the output token limit (finish_reason=length); "
+                    "the subtitle batch may need to be split"
+                )
             message_obj = choices[0].get("message") if isinstance(choices[0], dict) else None
             content = message_obj.get("content") if isinstance(message_obj, dict) else None
             if isinstance(content, list):
@@ -302,21 +355,30 @@ class LLMTranslator:
         messages: list[dict],
         expected_count: int,
         cancel_check: Callable[[], None],
+        *,
+        items: list[str] | None = None,
+        messages_factory: Callable[[list[str]], list[dict]] | None = None,
     ) -> list[str]:
         max_attempts = max(1, self.settings.llm_max_retries)
-        current = list(messages)
+        base_messages = list(messages)
+        current = base_messages
+        last_error: ResponseFormatError | None = None
         for attempt in range(1, max_attempts + 1):
             cancel_check()
             content = self._post_chat(client, current, self.settings.llm_json_mode)
             try:
                 return parse_translation_payload(content, expected_count)
             except ResponseFormatError as exc:
+                last_error = exc
                 if attempt >= max_attempts:
-                    raise TranslationError(f"LLM 返回的字幕 JSON 无法解析：{exc}") from exc
+                    break
                 logger.warning("Invalid subtitle JSON (%s/%s): %s", attempt, max_attempts, exc)
+                # Keep only the latest failed response instead of accumulating
+                # every prior attempt (which can push the next reply beyond the
+                # model's output limit and make truncation worse).
                 current = [
-                    *current,
-                    {"role": "assistant", "content": content},
+                    *base_messages,
+                    {"role": "assistant", "content": content[:4000]},
                     {
                         "role": "user",
                         "content": (
@@ -327,7 +389,40 @@ class LLMTranslator:
                         ),
                     },
                 ]
-        raise TranslationError("LLM 字幕 JSON 多次解析失败")
+
+        # Smaller batches need shorter JSON responses and are far less likely
+        # to be truncated or malformed; split and retry before giving up.
+        if items is not None and messages_factory is not None and len(items) > 1:
+            middle = len(items) // 2
+            left_items = items[:middle]
+            right_items = items[middle:]
+            logger.warning(
+                "Subtitle JSON still invalid after %d attempts; splitting batch of %d into %d + %d",
+                max_attempts,
+                len(items),
+                len(left_items),
+                len(right_items),
+            )
+            left = self._request_translations(
+                client,
+                messages_factory(left_items),
+                len(left_items),
+                cancel_check,
+                items=left_items,
+                messages_factory=messages_factory,
+            )
+            right = self._request_translations(
+                client,
+                messages_factory(right_items),
+                len(right_items),
+                cancel_check,
+                items=right_items,
+                messages_factory=messages_factory,
+            )
+            return left + right
+        raise TranslationError(
+            f"LLM 返回的字幕 JSON 无法解析：{last_error or '不是有效的 JSON'}"
+        ) from last_error
 
     # -- Prompts ------------------------------------------------------------
     def _translation_messages(
@@ -663,16 +758,30 @@ class LLMTranslator:
                     if pos in translated
                 ]
                 texts = [cue.text for _, cue in batch]
-                messages = self._translation_messages(
-                    texts,
-                    source_name=source_name,
-                    target_name=target_name,
-                    style=style,
-                    glossary=glossary,
-                    context=context,
-                    max_chars=max_chars,
+
+                def build_messages(
+                    values: list[str],
+                    _context: list[tuple[str, str]] = context,
+                ) -> list[dict]:
+                    return self._translation_messages(
+                        values,
+                        source_name=source_name,
+                        target_name=target_name,
+                        style=style,
+                        glossary=glossary,
+                        context=_context,
+                        max_chars=max_chars,
+                    )
+
+                messages = build_messages(texts)
+                mapping = self._request_translations(
+                    client,
+                    messages,
+                    len(batch),
+                    cancel_check,
+                    items=texts,
+                    messages_factory=build_messages,
                 )
-                mapping = self._request_translations(client, messages, len(batch), cancel_check)
                 translated.update(zip(ids, mapping))
                 if checkpoint is not None:
                     self._save_translation_checkpoint(
@@ -707,14 +816,24 @@ class LLMTranslator:
                         for batch in shorten_batches:
                             cancel_check()
                             ids = [item_id for item_id, _ in batch]
-                            messages = self._shorten_messages(
-                                [text for _, text in batch],
-                                target_name=target_name,
-                                max_chars=max_chars,
-                                glossary=glossary,
-                            )
+                            shorten_texts = [text for _, text in batch]
+
+                            def build_shorten_messages(values: list[str]) -> list[dict]:
+                                return self._shorten_messages(
+                                    values,
+                                    target_name=target_name,
+                                    max_chars=max_chars,
+                                    glossary=glossary,
+                                )
+
+                            messages = build_shorten_messages(shorten_texts)
                             mapping = self._request_translations(
-                                client, messages, len(batch), cancel_check
+                                client,
+                                messages,
+                                len(batch),
+                                cancel_check,
+                                items=shorten_texts,
+                                messages_factory=build_shorten_messages,
                             )
                             translated.update(zip(ids, mapping))
                             if checkpoint is not None:

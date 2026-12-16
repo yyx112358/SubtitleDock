@@ -733,11 +733,20 @@ def test_submit_or_skip_skips_only_when_sidecar_still_exists(settings):
     assert new_job is not None and reason is None
     manager.cancel(new_job.id)
 
-    # Editing the source file invalidates the old record too.
+    # Editing the source file invalidates the old record too, but the existing
+    # target sidecar then requires explicit confirmation.
     sidecar.write_text("subtitle", encoding="utf-8")
     video.write_bytes(b"video changed")
     assert video.stat().st_size != stat.st_size
-    new_job2, reason = manager.submit_or_skip(params, video, "clip.mp4", skip_processed=True)
+    blocked, reason = manager.submit_or_skip(params, video, "clip.mp4", skip_processed=True)
+    assert blocked is None and reason == "existing"
+    new_job2, reason = manager.submit_or_skip(
+        params,
+        video,
+        "clip.mp4",
+        skip_processed=True,
+        confirm_existing=True,
+    )
     assert new_job2 is not None and reason is None
 
 

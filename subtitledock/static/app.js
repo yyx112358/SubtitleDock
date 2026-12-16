@@ -454,7 +454,11 @@ async function apiFetch(url, options) {
     handleNasLocked();
   }
   if (!response.ok) {
-    throw new Error(errorDetail(data, response.status));
+    const error = new Error(errorDetail(data, response.status));
+    error.status = response.status;
+    error.code = data && data.code;
+    error.existing = data && data.existing;
+    throw error;
   }
   return data;
 }
@@ -782,15 +786,37 @@ function renderInbox(files) {
   }
 }
 
+async function postInboxJob(name, options, confirmExisting) {
+  return apiFetch("/api/jobs", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      filename: name,
+      options,
+      confirm_existing: confirmExisting,
+    }),
+  });
+}
+
 async function submitInbox(name, button) {
   button.disabled = true;
   button.textContent = "提交中…";
+  const options = collectOptions();
   try {
-    await apiFetch("/api/jobs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ filename: name, options: collectOptions() }),
-    });
+    try {
+      await postInboxJob(name, options, false);
+    } catch (err) {
+      if (!err || err.code !== "existing_subtitle") throw err;
+      const confirmed = await askConfirm({
+        title: "已有目标语言字幕",
+        message: `${err.message}\n\n仍要重新处理该视频吗？（同名字幕文件可能被覆盖）`,
+        confirmText: "仍然处理",
+        danger: true,
+      });
+      if (!confirmed) return;
+      button.textContent = "提交中…";
+      await postInboxJob(name, options, true);
+    }
     showToast(`已加入队列：${name}`, "success");
     await refreshJobs();
   } catch (err) {
@@ -809,33 +835,69 @@ async function submitBatch(button) {
       "将递归扫描本地视频文件夹，并按当前参数提交视频。" +
       (skipProcessed
         ? "已成功处理且文件未变化的视频会自动跳过；"
-        : "已取消“跳过已处理”，将强制重新处理全部视频；") +
-      "同名 SRT 可能被覆盖。",
+        : "已取消“跳过已处理”，将强制重新处理已有记录的视频；") +
+      "同目录或视频内已有目标语言字幕的视频会先跳过，之后再单独询问是否仍要处理；同名 SRT 可能被覆盖。",
     confirmText: "开始批量处理",
   });
   if (!confirmed) return;
   const oldText = button.textContent;
   button.disabled = true;
   button.textContent = "扫描并提交中…";
+  const payload = {
+    options: collectOptions(),
+    recursive: true,
+    limit: 5000,
+    skip_processed: skipProcessed,
+  };
   try {
     const data = await apiFetch("/api/jobs/batch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        options: collectOptions(),
-        recursive: true,
-        limit: 5000,
-        skip_processed: skipProcessed,
-      }),
+      body: JSON.stringify(payload),
     });
-    const submitted = data.jobs ? data.jobs.length : 0;
-    const skipped = data.skipped ? data.skipped.length : 0;
-    if (submitted && skipped) {
-      showToast(`已加入队列 ${submitted} 个，跳过已处理/进行中 ${skipped} 个`, "success");
-    } else if (submitted) {
-      showToast(`已加入队列：${submitted} 个任务`, "success");
+    let submitted = data.jobs ? data.jobs.length : 0;
+    let skipped = (data.skipped || []).filter((item) => item.reason !== "existing").length;
+    const existingSkipped = (data.skipped || []).filter(
+      (item) => item.reason === "existing"
+    );
+    let acceptedExisting = false;
+    if (existingSkipped.length > 0) {
+      const names = existingSkipped.slice(0, 6).map((item) => item.name);
+      if (existingSkipped.length > names.length) {
+        names.push(`…另 ${existingSkipped.length - names.length} 个`);
+      }
+      const forceExisting = await askConfirm({
+        title: "已有目标语言字幕",
+        message:
+          `有 ${existingSkipped.length} 个视频已存在目标语言字幕，本次已跳过：\n` +
+          names.join("\n") +
+          `\n\n仍要重新处理这 ${existingSkipped.length} 个视频吗？（同名字幕可能被覆盖）`,
+        confirmText: "仍然处理",
+        danger: true,
+      });
+      if (forceExisting) {
+        const retry = await apiFetch("/api/jobs/batch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...payload, confirm_existing: true }),
+        });
+        submitted += retry.jobs ? retry.jobs.length : 0;
+        skipped += (retry.skipped || []).length;
+        acceptedExisting = true;
+      } else {
+        skipped += existingSkipped.length;
+      }
+    }
+    const parts = [];
+    if (submitted) parts.push(`已加入队列 ${submitted} 个`);
+    if (skipped) parts.push(`跳过 ${skipped} 个`);
+    if (existingSkipped.length > 0 && !acceptedExisting) {
+      parts.push(`其中已有目标字幕 ${existingSkipped.length} 个`);
+    }
+    if (submitted) {
+      showToast(parts.join("，"), "success");
     } else {
-      showToast(`没有新任务：跳过已处理/进行中 ${skipped} 个视频`, "success");
+      showToast(`没有新任务：${parts.join("，") || "全部已跳过"}`, "success");
     }
     await refreshJobs();
   } catch (err) {
@@ -852,11 +914,12 @@ function setUploadProgress(percent, text) {
   $("#uploadProgressText").textContent = text;
 }
 
-function uploadFiles(files) {
+function uploadFiles(files, confirmExisting) {
   return new Promise((resolve, reject) => {
     const form = new FormData();
     for (const file of files) form.append("files", file);
     form.append("options", JSON.stringify(collectOptions()));
+    form.append("confirm_existing", confirmExisting ? "true" : "false");
 
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/jobs/upload");
@@ -877,7 +940,11 @@ function uploadFiles(files) {
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve(data);
       } else {
-        reject(new Error(errorDetail(data, xhr.status)));
+        const err = new Error(errorDetail(data, xhr.status));
+        err.status = xhr.status;
+        err.code = data && data.code;
+        err.existing = data && data.existing;
+        reject(err);
       }
     };
     xhr.send(form);
@@ -901,7 +968,24 @@ async function handleUpload(event) {
   wrap.classList.remove("hidden");
   setUploadProgress(0, "准备上传");
   try {
-    const data = await uploadFiles(files);
+    let data = null;
+    try {
+      data = await uploadFiles(files, false);
+    } catch (err) {
+      if (!err || err.code !== "existing_subtitle") throw err;
+      const confirmed = await askConfirm({
+        title: "已有目标语言字幕",
+        message: `${err.message}\n\n仍要重新上传并处理这些视频吗？`,
+        confirmText: "仍然处理",
+        danger: true,
+      });
+      if (!confirmed) {
+        wrap.classList.add("hidden");
+        return;
+      }
+      setUploadProgress(0, "重新上传中");
+      data = await uploadFiles(files, true);
+    }
     showToast(`已加入队列：${(data.jobs || []).length} 个任务`, "success");
     $("#fileInput").value = "";
     await refreshJobs();

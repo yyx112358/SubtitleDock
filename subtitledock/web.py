@@ -23,6 +23,7 @@ from .config import Settings
 from .errors import JobActiveError
 from .files import clean_filename
 from .jobs import JobManager, JobRecord
+from .languages import LANGUAGE_LABELS, base_language
 from .media import probe_duration_seconds
 from .nas import NasError, NasMounter, normalize_subpath
 from .schemas import (
@@ -59,6 +60,22 @@ def _validation_message(exc: ValidationError) -> str:
         message = error.get("msg", "参数无效")
         messages.append(f"{location}: {message}" if location else message)
     return "；".join(messages) or "参数无效"
+
+
+def _existing_subtitle_conflict(existing: list[str], target_lang: str) -> JSONResponse:
+    label = LANGUAGE_LABELS.get(base_language(target_lang), target_lang)
+    shown = existing[:5]
+    if len(existing) > len(shown):
+        shown.append(f"…另 {len(existing) - len(shown)} 项")
+    message = (
+        f"检测到已有目标语言（{label}）的字幕：\n"
+        + "\n".join(shown)
+        + "\n\n如仍要重新处理，请确认后继续。"
+    )
+    return JSONResponse(
+        status_code=409,
+        content={"detail": message, "code": "existing_subtitle", "existing": existing},
+    )
 
 
 def to_job_out(record: JobRecord, queue_position: int | None = None) -> JobOut:
@@ -481,8 +498,12 @@ def create_app(
         return files
 
     @app.post("/api/jobs", response_model=JobOut)
-    def submit_inbox(req: SubmitRequest) -> JobOut:
+    def submit_inbox(req: SubmitRequest):
         path, relative = resolve_inbox_path(req.filename)
+        if not req.confirm_existing:
+            existing = manager.existing_subtitles(path, req.options.target_lang)
+            if existing:
+                return _existing_subtitle_conflict(existing, req.options.target_lang)
         record = manager.submit(req.options, path, relative)
         return job_out(record)
 
@@ -506,6 +527,30 @@ def create_app(
             raise HTTPException(status_code=404, detail="本地视频文件夹中没有找到可处理的视频")
         jobs = []
         skipped: list[SkippedFile] = []
+        siblings_by_parent: dict[Path, set[str]] = {}
+        for path in found:
+            parent = path.parent
+            if parent not in siblings_by_parent:
+                try:
+                    siblings_by_parent[parent] = {
+                        entry.name for entry in parent.iterdir()
+                    }
+                except OSError:
+                    siblings_by_parent[parent] = set()
+        existing_by_path: dict[Path, list[str]] = {}
+        if not req.confirm_existing and found:
+            with ThreadPoolExecutor(max_workers=min(4, len(found))) as pool:
+                checks = list(
+                    pool.map(
+                        lambda path: manager.existing_subtitles(
+                            path,
+                            req.options.target_lang,
+                            sibling_names=siblings_by_parent.get(path.parent),
+                        ),
+                        found,
+                    )
+                )
+            existing_by_path = dict(zip(found, checks))
         for path in found:
             relative = path.relative_to(root).as_posix()
             record, reason = manager.submit_or_skip(
@@ -513,6 +558,11 @@ def create_app(
                 path,
                 relative,
                 skip_processed=req.skip_processed,
+                confirm_existing=req.confirm_existing,
+                existing=(
+                    existing_by_path.get(path) if not req.confirm_existing else None
+                ),
+                sibling_names=siblings_by_parent.get(path.parent),
             )
             if record is None:
                 skipped.append(SkippedFile(name=relative, reason=reason or "done"))
@@ -524,6 +574,7 @@ def create_app(
     async def upload_jobs(
         files: list[UploadFile] = File(...),
         options: str = Form("{}"),
+        confirm_existing: bool = Form(False),
     ) -> UploadResponse:
         try:
             params = JobParams.model_validate_json(options or "{}")
@@ -569,6 +620,15 @@ def create_app(
                 if size == 0:
                     raise HTTPException(status_code=400, detail=f"文件为空：{original}")
                 saved.append((target, original))
+
+            if not confirm_existing:
+                conflicts: list[str] = []
+                for path, original in saved:
+                    existing = manager.existing_subtitles(path, params.target_lang)
+                    if existing:
+                        conflicts.append(f"{original}：" + "；".join(existing))
+                if conflicts:
+                    return _existing_subtitle_conflict(conflicts, params.target_lang)
 
             # Ownership of the successfully saved files is transferred to jobs.
             keep_files = True
