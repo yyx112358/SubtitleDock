@@ -118,6 +118,7 @@ def create_app(
         manager = JobManager(settings)
     if mounter is None:
         mounter = NasMounter(settings)
+    manager.inbox_path_resolver = mounter.inbox_path
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):

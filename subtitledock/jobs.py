@@ -604,6 +604,11 @@ class JobManager:
         self._nas_ready = threading.Event()
         self._threads: list[threading.Thread] = []
         self._started = False
+        # Set by the web app to NasMounter.inbox_path so jobs recorded under an
+        # older inbox layout can be relocated under the selected folder.
+        self.inbox_path_resolver: Callable[[], Path] | None = None
+        self._recovery_done = threading.Event()
+        self._recovery_lock = threading.Lock()
 
     # -- lifecycle ----------------------------------------------------------
     def start(self) -> None:
@@ -617,10 +622,12 @@ class JobManager:
             self._cleanup_orphan_uploads()
             self._stop.clear()
             self._nas_ready.clear()
+            self._recovery_done.clear()
             # A configured NAS must be unlocked (or already mounted after an
             # in-container process restart) before workers touch /inbox.
             if not self.settings.nas_required or is_cifs_mounted(self.settings.inbox_dir):
                 self._nas_ready.set()
+                self._recovery_done.set()
             worker_count = max(1, int(self.settings.max_concurrent_jobs))
             self._threads = [
                 threading.Thread(
@@ -659,6 +666,90 @@ class JobManager:
     @property
     def nas_ready(self) -> bool:
         return self._nas_ready.is_set()
+
+    def _rebased_input_path(self, record: JobRecord) -> Path | None:
+        """Relocate a missing inbox job path under the currently selected folder.
+
+        Jobs queued before the inbox mount switched from a NAS subpath to the
+        share root still store ``/inbox/<name>``; the current selected inbox
+        is ``/inbox/<subpath>/<name>``. Only relocate when the recorded path is
+        missing and the same relative path exists under the current inbox.
+        """
+        if self.inbox_path_resolver is None:
+            return None
+        try:
+            recorded = Path(record.input_path).resolve()
+            if recorded.is_file():
+                return None
+            inbox_root = self.settings.inbox_dir.resolve()
+            relative = recorded.relative_to(inbox_root)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        try:
+            current_root = Path(self.inbox_path_resolver()).resolve()
+        except (OSError, RuntimeError):
+            return None
+        candidate = (current_root / relative).resolve()
+        try:
+            candidate.relative_to(current_root)
+        except ValueError:
+            return None
+        if candidate != recorded and candidate.is_file():
+            return candidate
+        return None
+
+    def recover_rebased_failed_jobs(self) -> int:
+        """Requeue failed jobs whose only problem was a stale inbox path."""
+        recovered = 0
+        with self._state_lock:
+            for job_id in self.store.ids_by_status(JobStatus.FAILED):
+                record = self.store.get(job_id)
+                if record is None or not (record.error or "").startswith("输入文件不存在："):
+                    continue
+                rebased = self._rebased_input_path(record)
+                if rebased is None:
+                    continue
+                self._restart_flags.discard(job_id)
+                self.store.update(
+                    job_id,
+                    input_path=str(rebased),
+                    status=JobStatus.QUEUED,
+                    stage=Stage.QUEUED,
+                    progress=0.0,
+                    error=None,
+                    warnings=[],
+                    artifacts=[],
+                    detected_language=None,
+                    translated=None,
+                    latest_source_text=None,
+                    latest_translation_text=None,
+                    latest_start=None,
+                    latest_end=None,
+                    latest_translation_start=None,
+                    latest_translation_end=None,
+                    waiting_for=None,
+                    llm_prompt_tokens=0,
+                    llm_completion_tokens=0,
+                    llm_total_tokens=0,
+                    llm_cached_tokens=0,
+                    llm_requests=0,
+                    stage_started_at=None,
+                    started_at=None,
+                    finished_at=None,
+                    output_mode_actual=None,
+                    result_size=None,
+                    result_mtime_ns=None,
+                )
+                self._events[job_id] = threading.Event()
+                self._queue.put(job_id)
+                recovered += 1
+                logger.info(
+                    "job %s requeued with rebased input path: %s -> %s",
+                    job_id,
+                    record.input_path,
+                    rebased,
+                )
+        return recovered
 
     # -- public API ---------------------------------------------------------
     def _submit_locked(
@@ -1052,6 +1143,14 @@ class JobManager:
         while not self._stop.is_set():
             if not self._nas_ready.wait(timeout=0.25):
                 continue
+            if not self._recovery_done.is_set():
+                # Runs once just after the NAS share is unlocked: repair failed
+                # jobs left over from an older inbox mount layout, then allow
+                # normal queue processing to continue.
+                with self._recovery_lock:
+                    if not self._recovery_done.is_set():
+                        self.recover_rebased_failed_jobs()
+                        self._recovery_done.set()
             try:
                 job_id = self._queue.get(timeout=0.25)
             except queue.Empty:
@@ -1171,6 +1270,18 @@ class JobManager:
 
                 try:
                     check_cancel()
+                    rebased = self._rebased_input_path(record)
+                    if rebased is not None:
+                        logger.info(
+                            "job %s input path rebased: %s -> %s",
+                            job_id,
+                            record.input_path,
+                            rebased,
+                        )
+                        self.store.update(job_id, input_path=str(rebased))
+                        refreshed = self.store.get(job_id)
+                        if refreshed is not None:
+                            record = refreshed
                     work_dir.mkdir(parents=True, exist_ok=True)
                     output_dir.mkdir(parents=True, exist_ok=True)
                     result: PipelineResult = self.runner(

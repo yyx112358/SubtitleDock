@@ -366,6 +366,123 @@ def test_manager_refuses_to_delete_active_job(settings, tmp_path):
         manager.shutdown()
 
 
+def test_queued_job_waits_for_nas_unlock_and_rebases_legacy_inbox_path(settings):
+    settings.ensure_dirs()
+    settings.nas_unc = "//192.168.1.10/share/old"
+    selected = settings.inbox_dir / "share" / "selected"
+    selected.mkdir(parents=True)
+    (selected / "legacy.mp4").write_bytes(b"video")
+    old_path = settings.inbox_dir / "legacy.mp4"
+    assert not old_path.exists()
+
+    store = JobStore(settings.db_path)
+    store.initialize()
+    now = utc_now_iso()
+    store.create(
+        JobRecord(
+            id="legacy1",
+            status=JobStatus.QUEUED,
+            stage=Stage.QUEUED,
+            progress=0.0,
+            input_name="legacy.mp4",
+            input_path=str(old_path),
+            params=JobParams(),
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    seen: list[Path] = []
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        seen.append(Path(input_path))
+        return PipelineResult(
+            artifacts=[], warnings=[], detected_language="en", translated=False
+        )
+
+    manager = JobManager(settings, store=store, runner=runner)
+    manager.inbox_path_resolver = lambda: selected
+    manager.start()
+    try:
+        time.sleep(0.35)
+        # Locked NAS: the queued job must not be touched or failed yet.
+        assert seen == []
+        assert store.get("legacy1").status == JobStatus.QUEUED
+
+        manager.mark_nas_ready()
+        done = _wait_for(
+            lambda: (
+                job
+                if (job := store.get("legacy1")) and job.status == JobStatus.DONE
+                else None
+            )
+        )
+        expected = (selected / "legacy.mp4").resolve()
+        assert seen == [expected]
+        assert done.input_path == str(expected)
+    finally:
+        manager.shutdown()
+
+
+def test_failed_legacy_inbox_job_is_requeued_after_nas_unlock(settings):
+    settings.ensure_dirs()
+    settings.nas_unc = "//192.168.1.10/share/old"
+    selected = settings.inbox_dir / "share" / "selected"
+    selected.mkdir(parents=True)
+    (selected / "legacy.mp4").write_bytes(b"video")
+    old_path = settings.inbox_dir / "legacy.mp4"
+
+    store = JobStore(settings.db_path)
+    store.initialize()
+    now = utc_now_iso()
+    store.create(
+        JobRecord(
+            id="legacyfailed",
+            status=JobStatus.FAILED,
+            stage=Stage.FAILED,
+            progress=1.0,
+            input_name="legacy.mp4",
+            input_path=str(old_path),
+            params=JobParams(),
+            error=f"输入文件不存在：{old_path}",
+            created_at=now,
+            updated_at=now,
+            started_at=now,
+            finished_at=now,
+        )
+    )
+    seen: list[Path] = []
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        seen.append(Path(input_path))
+        return PipelineResult(
+            artifacts=[], warnings=[], detected_language="en", translated=False
+        )
+
+    manager = JobManager(settings, store=store, runner=runner)
+    manager.inbox_path_resolver = lambda: selected
+    manager.start()
+    try:
+        time.sleep(0.35)
+        assert seen == []
+        assert store.get("legacyfailed").status == JobStatus.FAILED
+
+        manager.mark_nas_ready()
+        done = _wait_for(
+            lambda: (
+                job
+                if (job := store.get("legacyfailed")) and job.status == JobStatus.DONE
+                else None
+            )
+        )
+        expected = (selected / "legacy.mp4").resolve()
+        assert seen == [expected]
+        assert done.input_path == str(expected)
+        assert done.error is None
+        assert done.finished_at is not None
+    finally:
+        manager.shutdown()
+
+
 def test_manager_requeues_interrupted_job_and_keeps_work_dir(settings, tmp_path):
     settings.ensure_dirs()
     store = JobStore(settings.db_path)
