@@ -541,6 +541,10 @@ function savePreferences() {
     }
     const modelSelect = $("#modelSelect");
     if (modelSelect && modelSelect.value) prefs.model = modelSelect.value;
+    const vadFilter = $("#vadFilter");
+    if (vadFilter) prefs.vadFilter = vadFilter.checked;
+    const glossary = $("#glossary");
+    if (glossary) prefs.glossary = glossary.value;
     const asrPrefs = {};
     for (const node of asrInputNodes()) {
       const key = node.dataset.asrKey;
@@ -580,6 +584,10 @@ function restorePreferences() {
     }
   }
   if (prefs.asr && typeof prefs.asr === "object") applyAsrValues(prefs.asr);
+  const vadFilter = $("#vadFilter");
+  if (vadFilter && typeof prefs.vadFilter === "boolean") {
+    vadFilter.checked = prefs.vadFilter;
+  }
   const previewTranslation = $("#previewTranslation");
   if (previewTranslation && typeof prefs.previewTranslation === "boolean") {
     previewTranslation.checked = prefs.previewTranslation;
@@ -587,6 +595,10 @@ function restorePreferences() {
   const skipProcessed = $("#skipProcessed");
   if (skipProcessed && typeof prefs.skipProcessed === "boolean") {
     skipProcessed.checked = prefs.skipProcessed;
+  }
+  const glossary = $("#glossary");
+  if (glossary && typeof prefs.glossary === "string") {
+    glossary.value = prefs.glossary;
   }
 }
 
@@ -618,8 +630,14 @@ function initPreferences() {
   };
   for (const selector of Object.values(PREF_FIELDS)) bind(selector);
   bind("#modelSelect");
+  bind("#vadFilter");
   bind("#previewTranslation");
   bind("#skipProcessed");
+  const glossary = $("#glossary");
+  if (glossary) {
+    glossary.addEventListener("change", savePreferences);
+    glossary.addEventListener("input", savePreferences);
+  }
   for (const node of asrInputNodes()) {
     node.addEventListener("change", savePreferences);
     node.addEventListener("input", savePreferences);

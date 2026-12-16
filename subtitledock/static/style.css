@@ -1146,6 +1146,9 @@ code {
 
 .edit-job-overlay { z-index: 85; }
 
+/* Confirmations also open above the per-job edit dialog. */
+#confirmOverlay { z-index: 120; }
+
 .edit-job-box {
   width: min(720px, 100%);
   max-height: min(88vh, 760px);
