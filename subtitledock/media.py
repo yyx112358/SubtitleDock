@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable
 
 from .errors import JobCancelled, PipelineError, ReplaceFallback
-from .languages import ISO639_2, SUBTITLE_TRACK_TITLES
+from .languages import ISO639_2, base_language
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,21 @@ class SubtitleTrack:
     codec: str = ""
     language: str = ""
     title: str = ""
+
+
+@dataclass
+class EmbedSubtitleTrack:
+    """One subtitle file to embed into a video container."""
+
+    srt_path: Path
+    language: str
+    role: str  # "source", "translation" or "bilingual"
+    title: str
+    default: bool = False
+
+
+def _iso_code(language: str) -> str:
+    return ISO639_2.get(language, ISO639_2.get(base_language(language), language))
 
 
 @dataclass
@@ -321,20 +336,41 @@ def extract_audio(
     return output_path
 
 
+def _subtitle_metadata_args(
+    tracks: list[EmbedSubtitleTrack],
+    *,
+    start_ordinal: int,
+    title_suffix: str = "",
+    handler_prefix: str = "",
+) -> list[str]:
+    cmd: list[str] = []
+    for offset, track in enumerate(tracks):
+        ordinal = start_ordinal + offset
+        title = f"{track.title}{title_suffix}"
+        cmd += [
+            f"-metadata:s:s:{ordinal}",
+            f"language={_iso_code(track.language)}",
+            f"-metadata:s:s:{ordinal}",
+            f"title={title}",
+            f"-disposition:s:{ordinal}",
+            "default" if track.default else "0",
+        ]
+        if handler_prefix:
+            cmd += [f"-metadata:s:s:{ordinal}", f"handler_name={handler_prefix}{title}"]
+    return cmd
+
+
 def _mux_command(
     input_path: Path,
-    srt_path: Path,
+    tracks: list[EmbedSubtitleTrack],
     output_path: Path,
     video_stream_index: int | None,
-    target_lang: str,
     video_codec: list[str],
     audio_codec: list[str],
 ) -> list[str]:
     ffmpeg = _binary("ffmpeg")
     video_map = f"0:{video_stream_index}" if video_stream_index is not None else "0:v:0"
-    lang_iso = ISO639_2.get(target_lang, target_lang)
-    track_title = SUBTITLE_TRACK_TITLES.get(target_lang, target_lang)
-    return [
+    cmd = [
         ffmpeg,
         "-y",
         "-nostdin",
@@ -343,40 +379,39 @@ def _mux_command(
         "error",
         "-i",
         str(input_path),
-        "-i",
-        str(srt_path),
+    ]
+    for track in tracks:
+        cmd += ["-i", str(track.srt_path)]
+    cmd += [
         "-map",
         video_map,
         "-map",
         "0:a?",
-        "-map",
-        "1:0",
         "-map_chapters",
         "0",
+    ]
+    for index in range(len(tracks)):
+        cmd += ["-map", f"{index + 1}:0"]
+    cmd += [
         *video_codec,
         *audio_codec,
         "-c:s",
         "mov_text",
-        "-metadata:s:s:0",
-        f"language={lang_iso}",
-        "-metadata:s:s:0",
-        f"title={track_title}",
-        "-disposition:s:0",
-        "default",
+        *_subtitle_metadata_args(tracks, start_ordinal=0, handler_prefix="SubtitleDock "),
         "-movflags",
         "+faststart",
         str(output_path),
     ]
+    return cmd
 
 
 def mux_subtitles_into_mp4(
     input_path: str | Path,
-    srt_path: str | Path,
+    tracks: list[EmbedSubtitleTrack],
     output_mp4: str | Path,
     media: MediaInfo,
-    target_lang: str,
 ) -> str:
-    """Soft-mux an SRT subtitle track into an MP4.
+    """Soft-mux one or more SRT tracks into a new MP4.
 
     Returns one of "copy", "audio_reencoded" or "video_reencoded". The first
     attempt keeps every stream as-is; later attempts only run when the input
@@ -384,8 +419,9 @@ def mux_subtitles_into_mp4(
     """
     if not media.has_video:
         raise PipelineError("输入文件没有视频画面，无法封装 MP4")
+    if not tracks:
+        raise PipelineError("没有可封装的字幕轨")
     input_file = Path(input_path)
-    srt_file = Path(srt_path)
     output_file = Path(output_mp4)
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -406,10 +442,9 @@ def mux_subtitles_into_mp4(
             output_file.unlink()
         cmd = _mux_command(
             input_file,
-            srt_file,
+            tracks,
             output_file,
             media.video_stream_index,
-            target_lang,
             video_args,
             audio_args,
         )
@@ -424,7 +459,7 @@ def mux_subtitles_into_mp4(
         except FileNotFoundError as exc:
             raise PipelineError("封装 MP4 失败：找不到 FFmpeg") from exc
         if proc.returncode == 0 and output_file.is_file() and output_file.stat().st_size > 0:
-            logger.info("MP4 mux mode=%s", mode)
+            logger.info("MP4 mux mode=%s tracks=%d", mode, len(tracks))
             return mode
         last_error = _tail(proc.stderr)
         logger.warning("MP4 mux mode=%s failed: %s", mode, last_error)
@@ -462,36 +497,60 @@ def replace_subtitle_codec(input_path: str | Path) -> str | None:
     return REPLACE_SUBTITLE_CODECS.get(Path(input_path).suffix.lower())
 
 
-def _subtitledock_track_indices(media: MediaInfo, target_lang: str) -> list[int]:
-    """Absolute stream indices of subtitle tracks this tool embedded earlier."""
-    lang_iso = ISO639_2.get(target_lang, target_lang).lower()
+def _subtitledock_track_indices(
+    media: MediaInfo, target_lang: str, source_lang: str | None = None
+) -> list[int]:
+    """Absolute stream indices of subtitle tracks this tool embedded earlier.
+
+    Tracks embedded for the same translation set (target language translation
+    and bilingual tracks, plus the source-language original track) are replaced
+    on a forced rerun instead of stacking duplicates.
+    """
+    target_iso = _iso_code(target_lang).lower()
+    target_base = base_language(target_lang)
+    source_base = base_language(source_lang) if source_lang else ""
+    source_iso = _iso_code(source_base).lower() if source_base else ""
     removed: list[int] = []
     for track in media.subtitle_tracks:
         if "subtitledock" not in track.title.lower():
             continue
-        if track.language.lower() in {"", lang_iso, target_lang.lower()}:
+        lang = track.language.lower()
+        if lang in {"", target_iso, target_lang.lower(), target_base}:
+            removed.append(track.index)
+        elif source_base and lang in {source_iso, source_base} and "原文" in track.title:
             removed.append(track.index)
     return removed
 
 
-def expected_embedded_subtitle_count(media: MediaInfo, target_lang: str) -> int:
-    removed = _subtitledock_track_indices(media, target_lang)
-    return media.subtitle_streams - len(removed) + 1
+def expected_embedded_subtitle_count(
+    media: MediaInfo,
+    target_lang: str,
+    source_lang: str | None = None,
+    added_tracks: int = 1,
+) -> int:
+    removed = _subtitledock_track_indices(media, target_lang, source_lang)
+    return media.subtitle_streams - len(removed) + int(added_tracks)
 
 
 def _replace_mux_command(
     input_path: Path,
-    srt_path: Path,
+    tracks: list[EmbedSubtitleTrack],
     output_path: Path,
     media: MediaInfo,
-    target_lang: str,
     codec: str,
 ) -> list[str]:
+    if not tracks:
+        raise ReplaceFallback("没有可内嵌的字幕轨")
     ffmpeg = _binary("ffmpeg")
-    removed = _subtitledock_track_indices(media, target_lang)
-    new_sub_index = media.subtitle_streams - len(removed)
-    lang_iso = ISO639_2.get(target_lang, target_lang)
-    track_title = SUBTITLE_TRACK_TITLES.get(target_lang, target_lang) + SUBTITLEDOCK_TRACK_TITLE_SUFFIX
+    target_lang = next(
+        (track.language for track in tracks if track.role == "translation"),
+        tracks[0].language,
+    )
+    source_lang = next(
+        (track.language for track in tracks if track.role == "source"),
+        None,
+    )
+    removed = _subtitledock_track_indices(media, target_lang, source_lang)
     cmd = [
         ffmpeg,
         "-y",
@@ -501,33 +560,27 @@ def _replace_mux_command(
         "error",
         "-i",
         str(input_path),
-        "-i",
-        str(srt_path),
-        # Preserve every original stream (video, all audio, existing subtitles,
-        # attachments, data streams and chapters), then append the new subtitle.
-        "-map",
-        "0",
     ]
+    for track in tracks:
+        cmd += ["-i", str(track.srt_path)]
+    # Preserve every original stream (video, all audio, existing subtitles,
+    # attachments, data streams and chapters), drop stale SubtitleDock tracks,
+    # then append the new subtitle tracks.
+    cmd += ["-map", "0"]
     for index in removed:
         cmd += ["-map", f"-0:{index}"]
-    cmd += [
-        "-map",
-        "1:0",
-        "-map_chapters",
-        "0",
-        "-c",
-        "copy",
-        f"-c:s:{new_sub_index}",
-        codec,
-        f"-metadata:s:s:{new_sub_index}",
-        f"language={lang_iso}",
-        f"-metadata:s:s:{new_sub_index}",
-        f"title={track_title}",
-        f"-metadata:s:s:{new_sub_index}",
-        f"handler_name=SubtitleDock {SUBTITLE_TRACK_TITLES.get(target_lang, target_lang)}",
-        f"-disposition:s:{new_sub_index}",
-        "default",
-    ]
+    for index in range(len(tracks)):
+        cmd += ["-map", f"{index + 1}:0"]
+    cmd += ["-map_chapters", "0", "-c", "copy"]
+    first_new = media.subtitle_streams - len(removed)
+    for offset in range(len(tracks)):
+        cmd += [f"-c:s:{first_new + offset}", codec]
+    cmd += _subtitle_metadata_args(
+        tracks,
+        start_ordinal=first_new,
+        title_suffix=SUBTITLEDOCK_TRACK_TITLE_SUFFIX,
+        handler_prefix="SubtitleDock ",
+    )
     if codec == "mov_text":
         cmd += ["-movflags", "+faststart"]
     cmd.append(str(output_path))
@@ -568,22 +621,19 @@ def _run_cancellable(
 
 def mux_embedded_local(
     input_path: str | Path,
-    srt_path: str | Path,
+    tracks: list[EmbedSubtitleTrack],
     local_output: str | Path,
     media: MediaInfo,
-    target_lang: str,
     codec: str,
     cancel_check: Callable[[], None] | None = None,
 ) -> Path:
-    """Mux the subtitle into a local stream-copied file; never touches the source."""
+    """Mux subtitle tracks into a local stream-copied file; never touches the source."""
     input_file = Path(input_path)
     output_file = Path(local_output)
     output_file.parent.mkdir(parents=True, exist_ok=True)
     if output_file.exists():
         output_file.unlink()
-    cmd = _replace_mux_command(
-        input_file, Path(srt_path), output_file, media, target_lang, codec
-    )
+    cmd = _replace_mux_command(input_file, tracks, output_file, media, codec)
     _run_cancellable(cmd, cancel_check, "内嵌字幕封装失败")
     if not output_file.is_file() or output_file.stat().st_size <= 0:
         raise ReplaceFallback("内嵌字幕封装失败：没有生成有效的临时视频")
@@ -593,7 +643,6 @@ def mux_embedded_local(
 def verify_embedded_media(
     output_path: str | Path,
     original: MediaInfo,
-    target_lang: str,
     expected_subtitles: int | None = None,
 ) -> MediaInfo:
     """Probe a muxed/staged file and confirm the original content is intact."""
@@ -641,7 +690,7 @@ def publish_replaced_video(
     local_file: str | Path,
     original_path: str | Path,
     original_media: MediaInfo,
-    target_lang: str,
+    expected_subtitles: int,
     token: str,
     cancel_check: Callable[[], None] | None = None,
     progress_cb: Callable[[float], None] | None = None,
@@ -697,8 +746,12 @@ def publish_replaced_video(
             raise ReplaceFallback("暂存文件大小校验失败")
         if sha256_file(staging, cancel_check) != source_digest.hexdigest():
             raise ReplaceFallback("暂存文件 SHA-256 校验失败")
-        expected_subs = expected_embedded_subtitle_count(original_media, target_lang)
-        verify_embedded_media(staging, original_media, target_lang, expected_subs)
+        expected = (
+            expected_subtitles
+            if expected_subtitles is not None
+            else original_media.subtitle_streams + 1
+        )
+        verify_embedded_media(staging, original_media, expected)
         if cancel_check is not None:
             cancel_check()
         try:

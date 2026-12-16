@@ -24,7 +24,7 @@ from .errors import JobActiveError
 from .files import clean_filename
 from .jobs import JobManager, JobRecord
 from .media import probe_duration_seconds
-from .nas import NasError, NasMounter
+from .nas import NasError, NasMounter, normalize_subpath
 from .schemas import (
     ArtifactOut,
     BatchRequest,
@@ -32,6 +32,7 @@ from .schemas import (
     InboxFile,
     JobOut,
     JobParams,
+    JobUpdateRequest,
     SkippedFile,
     SubmitRequest,
     UploadResponse,
@@ -66,6 +67,7 @@ def to_job_out(record: JobRecord) -> JobOut:
             kind=artifact.kind,
             size=artifact.size,
             url=f"/api/jobs/{record.id}/artifacts/{quote(artifact.name, safe='')}",
+            track=artifact.track,
         )
         for artifact in record.artifacts
     ]
@@ -148,7 +150,11 @@ def create_app(
         # Read APIs stay locked so stale browser tabs notice the lock and show
         # the login page again, but stopping/deleting existing jobs never needs
         # the NAS share and must keep working.
-        if path in {"/api/jobs/cancel-all", "/api/jobs/clear-failed"}:
+        if path in {
+            "/api/jobs/cancel-all",
+            "/api/jobs/clear-failed",
+            "/api/jobs/clear-canceled",
+        }:
             return True
         if path.startswith("/api/jobs/") and (
             path.endswith("/cancel") or method.upper() == "DELETE"
@@ -202,7 +208,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="文件名无效")
         if not settings.is_allowed_video(parts[-1]):
             raise HTTPException(status_code=400, detail=f"不支持的视频格式：{parts[-1]}")
-        root = settings.inbox_dir.resolve()
+        root = mounter.inbox_path().resolve()
         path = root.joinpath(*parts).resolve()
         try:
             relative = path.relative_to(root)
@@ -213,7 +219,7 @@ def create_app(
         return path, relative.as_posix()
 
     def iter_inbox_videos(recursive: bool):
-        root = settings.inbox_dir.resolve()
+        root = mounter.inbox_path().resolve()
         if not root.is_dir():
             return
         if not recursive:
@@ -249,20 +255,27 @@ def create_app(
     def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html", media_type="text/html; charset=utf-8")
 
-    @app.get("/api/nas/status")
-    def nas_status() -> dict:
+    def nas_status_payload() -> dict:
         required = mounter.required
         mounted = bool(required and mounter.mounted())
+        inbox = mounter.inbox_path() if required else None
         return {
             "required": required,
             "mounted": mounted,
             "unc": mounter.unc if required else "",
+            "share_root": mounter.share_root if required else "",
             "vers": mounter.vers if required else "",
+            "inbox_relative": mounter.selected_subpath if required else "",
+            "inbox_exists": bool(inbox is not None and inbox.is_dir()) if required else True,
         }
+
+    @app.get("/api/nas/status")
+    def nas_status() -> dict:
+        return nas_status_payload()
 
     @app.post("/api/nas/mount")
     async def nas_mount(request: Request) -> dict:
-        """Mount the configured SMB share with credentials from the login page.
+        """Mount the SMB share with credentials from the login page.
 
         The body is parsed manually so validation errors can never echo the
         submitted password back. Credentials are used only for this mount call
@@ -292,7 +305,69 @@ def create_app(
         except NasError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         manager.mark_nas_ready()
-        return {"mounted": True}
+        return {"mounted": True, **nas_status_payload()}
+
+    @app.get("/api/nas/dirs")
+    def nas_dirs(path: str = "") -> dict:
+        """List subdirectories inside the mounted share for the folder picker."""
+        if not mounter.required:
+            raise HTTPException(status_code=400, detail="未配置 NAS_UNC。")
+        if not mounter.mounted():
+            raise HTTPException(status_code=423, detail="NAS 尚未挂载，请先登录 NAS。")
+        try:
+            relative = normalize_subpath(path)
+        except NasError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        mount_root = settings.inbox_dir.resolve()
+        target = mount_root.joinpath(*relative.split("/")) if relative else mount_root
+        if target.is_symlink() or not target.is_dir():
+            raise HTTPException(status_code=404, detail="文件夹不存在。")
+        try:
+            target.resolve().relative_to(mount_root)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="文件夹路径无效。") from exc
+        dirs: list[dict[str, str]] = []
+        try:
+            with os.scandir(target) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name.startswith(".") or name in SKIP_SCAN_DIRS:
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    child = f"{relative}/{name}" if relative else name
+                    dirs.append({"name": name, "path": child})
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"无法读取文件夹：{exc}") from exc
+        dirs.sort(key=lambda item: item["name"].lower())
+        parent = ""
+        if relative:
+            parent = relative.rsplit("/", 1)[0] if "/" in relative else ""
+        return {
+            "path": relative,
+            "parent": parent if relative else None,
+            "dirs": dirs,
+        }
+
+    @app.post("/api/nas/inbox")
+    async def nas_select_inbox(request: Request) -> dict:
+        """Choose the inbox subfolder inside the already-mounted share."""
+        if not mounter.required:
+            raise HTTPException(status_code=400, detail="未配置 NAS_UNC。")
+        try:
+            payload = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail="请求格式无效。") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("path"), str):
+            raise HTTPException(status_code=400, detail="文件夹路径无效。")
+        try:
+            relative = mounter.select_subpath(payload["path"])
+        except NasError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"inbox_relative": relative, "mounted": mounter.mounted()}
 
     @app.get("/api/health")
     def health() -> dict:
@@ -350,7 +425,7 @@ def create_app(
 
     @app.get("/api/inbox", response_model=list[InboxFile])
     def list_inbox() -> list[InboxFile]:
-        directory = settings.inbox_dir
+        directory = mounter.inbox_path()
         if not directory.is_dir():
             return []
         entries_info: list[tuple[Path, os.stat_result]] = []
@@ -399,7 +474,7 @@ def create_app(
 
     @app.post("/api/jobs/batch", response_model=BatchResponse)
     def submit_batch(req: BatchRequest) -> BatchResponse:
-        root = settings.inbox_dir.resolve()
+        root = mounter.inbox_path().resolve()
         if not root.is_dir():
             raise HTTPException(status_code=404, detail="本地视频文件夹不存在")
         found: list[Path] = []
@@ -503,10 +578,21 @@ def create_app(
     def clear_failed_jobs() -> dict:
         return {"deleted": manager.clear_failed()}
 
+    @app.post("/api/jobs/clear-canceled")
+    def clear_canceled_jobs() -> dict:
+        return {"deleted": manager.clear_canceled()}
+
     @app.get("/api/jobs/{job_id}", response_model=JobOut)
     def get_job(job_id: str) -> JobOut:
         record = manager.store.get(job_id)
         if record is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return to_job_out(record)
+
+    @app.patch("/api/jobs/{job_id}", response_model=JobOut)
+    def update_job(job_id: str, req: JobUpdateRequest) -> JobOut:
+        record, action = manager.update_params(job_id, req.options)
+        if record is None or action == "missing":
             raise HTTPException(status_code=404, detail="任务不存在")
         return to_job_out(record)
 

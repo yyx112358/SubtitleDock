@@ -9,7 +9,13 @@ import pytest
 from conftest import requires_ffmpeg
 from subtitledock.errors import PipelineError
 from subtitledock.errors import ReplaceFallback
-from subtitledock.media import extract_audio, mux_subtitles_into_mp4, probe_media, publish_replaced_video
+from subtitledock.media import (
+    EmbedSubtitleTrack,
+    extract_audio,
+    mux_subtitles_into_mp4,
+    probe_media,
+    publish_replaced_video,
+)
 
 FFPROBE = shutil.which("ffprobe")
 
@@ -38,8 +44,9 @@ def test_probe_extract_and_soft_mux(sample_video, tmp_path):
 
     srt = tmp_path / "sub.srt"
     srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n你好，世界\n", encoding="utf-8")
+    track = EmbedSubtitleTrack(srt, "zh", "translation", "译文 · 简体中文", True)
     output = tmp_path / "output.mp4"
-    mode = mux_subtitles_into_mp4(sample_video, srt, output, info, "zh")
+    mode = mux_subtitles_into_mp4(sample_video, [track], output, info)
     assert mode == "copy"
     assert output.is_file() and output.stat().st_size > 1000
 
@@ -86,7 +93,9 @@ def test_publish_replaced_video_keeps_original_when_copy_verification_fails(
     info = media_mod.probe_media(original)
     monkeypatch.setattr(media_mod, "sha256_file", lambda *args, **kwargs: "0" * 64)
     with pytest.raises(ReplaceFallback):
-        publish_replaced_video(local, original, info, "zh", "jobtoken", lambda: None)
+        publish_replaced_video(
+            local, original, info, info.subtitle_streams + 1, "jobtoken", lambda: None
+        )
     assert original.read_bytes() == before
     assert not list(nas_dir.glob(".*subtitledock-tmp-*"))
 
@@ -110,6 +119,8 @@ def test_publish_replaced_video_cancel_cleans_staging_and_keeps_original(
         raise JobCancelled()
 
     with pytest.raises(JobCancelled):
-        publish_replaced_video(local, original, info, "zh", "jobtoken", cancel)
+        publish_replaced_video(
+            local, original, info, info.subtitle_streams + 1, "jobtoken", cancel
+        )
     assert original.read_bytes() == before
     assert not list(nas_dir.glob(".*subtitledock-tmp-*"))

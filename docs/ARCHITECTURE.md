@@ -44,38 +44,49 @@ run_pipeline：
 ## 5. 字幕切分与输出
 
 - `subtitles.py` 根据词级时间戳与 `SubtitleConfig`（行长、行数、时长、标点/停顿、CPS）生成 cue。
-- `sidecar`：SRT 写入输出目录并同时写到原视频同目录。
-- `mp4`：FFmpeg 生成 `mov_text` 软字幕新 MP4，按需回退重编码音频/视频。
-- `replace`：仅支持 `MP4/MOV/M4V`（`mov_text`）和 `MKV`（`srt`）。
+- 发生翻译时固定生成三份 SRT：原文 `<stem>.<源语言>.srt`、译文 `<stem>.<目标语言>.srt`、双语 `<stem>.<目标语言>.bilingual.srt`；未翻译时只生成一份原文 SRT。产物通过 `Artifact.track` 区分 `source`/`translation`/`bilingual`。
+- `sidecar`：三份 SRT 写入输出目录并同时写到原视频同目录。
+- `mp4`：FFmpeg 生成三条 `mov_text` 软字幕新 MP4（默认译文轨），按需回退重编码音频/视频。
+- `replace`：仅支持 `MP4/MOV/M4V`（`mov_text`）和 `MKV`（`srt`），同样内嵌三条字幕轨。
 
 ### 替换原视频协议
 
-1. 在本地 `work/<job>/` 由 FFmpeg 进行流复制封装：`-map 0` 保留原视频全部流与章节，追加新字幕轨；若输入已有同语言且标题含 `SubtitleDock` 的旧轨则先排除，避免重复叠轨。
+1. 在本地 `work/<job>/` 由 FFmpeg 进行流复制封装：`-map 0` 保留原视频全部流与章节，追加原文/译文/双语字幕轨；若输入已有属于同一目标语言的 `SubtitleDock` 旧轨（译文/双语轨及原文轨）则先排除，避免重复叠轨。
 2. 本地 `ffprobe` 校验视频流/音轨数量、时长容差、新增字幕轨数量。
 3. 检查原视频所在文件系统剩余空间（新文件大小 + 32MB 余量）。
 4. 将本地文件按 4MB 块顺序复制到原视频同目录的隐藏暂存文件 `.<原名>.subtitledock-tmp-<job>-<rand>`，计算源 SHA-256、`fsync`。
 5. 校验暂存文件大小、SHA-256、`ffprobe` 流信息。
 6. `os.replace(staging, original)` 同目录原子替换；恢复权限位（忽略失败）。
 7. 返回替换后的 `size` 与 `mtime_ns`，写入 `jobs.result_size/result_mtime_ns` 供批量跳过判断。
-8. 任意失败/取消都会在 `finally` 删除暂存与本地临时文件，原视频保持不变；`replace` 捕获异常后回退 `sidecar` SRT 并记录警告。只有 `JobCancelled` 继续向上传播。
+8. 任意失败/取消都会在 `finally` 删除暂存与本地临时文件，原视频保持不变；`replace` 捕获普通异常后回退 `sidecar` SRT 并记录警告，`JobCancelled`/`JobRestart` 继续向上传播。
 
 > 暂存文件不可避免：若直接覆盖原文件，断网/断电会损坏原视频。FFmpeg 的封装始终在本地完成，NAS 上只有一次顺序复制。
 
 ## 6. 批量跳过已处理
 
-- `job_options_key(params)`：对目标/源语言、模型、输出模式、双语、术语表、VAD 与 ASR 参数做 SHA-256；预览开关不影响最终结果，不参与。
+- `job_options_key(params)`：对目标/源语言、模型、输出模式、术语表、VAD 与 ASR 参数做 SHA-256；预览开关不影响最终结果，不参与。
 - `JobManager.submit_or_skip()` 在状态锁内检查：
   - 同路径、同参数且状态为 `queued`/`running` → 跳过（`active`）；
   - 状态为 `done` 且结果仍有效 → 跳过（`done`）：
     - `replace`：当前文件 size/mtime_ns 等于 `result_size/result_mtime_ns`；
-    - `sidecar`/`fallback_sidecar`：原文件指纹未变且同目录 SRT 存在非空；
+    - `sidecar`/`fallback_sidecar`：原文件指纹未变且同目录全部字幕产物存在非空；
     - `mp4`/`output_only`：原文件指纹未变且对应产物存在非空。
   - 失败、取消、产物缺失或文件变化不跳过。
 
-## 7. NAS 安全挂载
+## 6.1 单任务选项修改与阶段重启
 
-- 配置 `NAS_UNC` 且处于 `auto`/`nas` 模式时，worker 在 `JobManager._nas_ready` 置位前不取任务；除 `/api/health`、`/api/nas/status`、`/api/nas/mount` 以及停止/删除任务接口外，API 返回 423。
+- `PATCH /api/jobs/{id}` 提交完整 `JobParams`；`JobManager.update_params()` 判断状态：
+  - `queued`：直接更新参数与 `options_key`，下次出队按新参数运行；
+  - `running`：写入新参数并置 `_restart_flags`，各阶段 `cancel_check` 以 `JobRestart`（继承 `JobCancelled`，避免被回退逻辑吞掉）协作中断当前流水线；worker 循环保留 `work/<job>` 目录，按变化范围清理缓存后重入流水线：ASR 相关变化清理 transcript/ASR 检查点/翻译检查点；仅翻译相关变化清理翻译检查点与输出；仅输出/预览变化保留已有缓存。音频 `audio16k.wav` 可复用时直接跳过提取，转录缓存用 ASR 参数签名校验；
+  - `done` 且仅修改 `preview_translation`：只更新参数，不重跑；
+  - 其他终态：清理旧产物与 sidecar，重置状态后重新入队。
+- 变化范围由 `param_change_scopes()` 分类为 `asr` / `translation` / `output` / `preview`。
+
+## 7. NAS 安全挂载与文件夹选择
+
+- 配置 `NAS_UNC` 且处于 `auto`/`nas` 模式时，worker 在 `JobManager._nas_ready` 置位前不取任务；除 `/api/health`、`/api/nas/status`、`/api/nas/mount` 以及停止/删除/清空任务接口外，API 返回 423。
 - 登录请求手动解析 JSON，避免校验错误回显密码；凭据写入 `/dev/shm` 下 0600 临时文件，执行 `mount -t cifs` 后立即删除。
+- 挂载点是共享根 `//主机/共享名`（`NAS_UNC` 的前两段），默认收件箱为共享名后的子路径；`/api/nas/dirs` 列出共享内子目录，`/api/nas/inbox` 选择并持久化到 `data/nas_state.json`（只保存共享与相对路径，不保存凭据）。
 - 密码不进入 SQLite、`.env`、Docker 配置、环境变量或日志。
 - 容器重启/重建后需重新登录一次；前端收到 423 会切回登录页并暂停轮询。
 
@@ -85,7 +96,8 @@ run_pipeline：
 - 约 0.8 秒轮询 `/api/jobs`，按结构签名增量更新；真实时间显示每秒刷新。
 - 原文/译文歌词块各自维护时间轴与历史，10 秒无滚动自动回底。
 - ETA 使用每任务/阶段最近约 30 秒采样的最小二乘回归；识别阶段以已识别音频位置/总时长衡量。
-- SRT/transcript 支持可拖动缩放的悬浮预览窗；停止/删除使用页面内确认弹窗。
+- SRT/transcript 支持可拖动缩放的悬浮预览窗（三条字幕轨分别预览/下载）；停止、清空、删除使用页面内确认弹窗。
+- 任务卡片“调整选项”弹窗与 NAS 文件夹选择弹窗复用主表单的选项与高级参数定义。
 
 ## 9. 数据目录
 

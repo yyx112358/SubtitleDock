@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,7 +61,7 @@ def test_mount_uses_temporary_credentials_file_and_removes_it(tmp_path, monkeypa
         "mount",
         "-t",
         "cifs",
-        "//192.168.1.10/share/--NOT YET",
+        "//192.168.1.10/share",
         str(settings.inbox_dir),
     ]
     assert "vers=3.1.1" in observed["options"]
@@ -117,6 +118,39 @@ def test_required_flag_uses_settings(tmp_path):
     settings.nas_unc = ""
     assert mounter.required is False
     assert mounter.mounted() is False
+
+
+def test_share_root_subpath_persistence_and_validation(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    settings.ensure_dirs()
+    mounter = NasMounter(settings, cred_dir=tmp_path / "shm")
+    assert mounter.share_root == "//192.168.1.10/share"
+    assert mounter.default_subpath == "--NOT YET"
+    assert mounter.selected_subpath == "--NOT YET"
+    target = settings.inbox_dir / "videos" / "2026"
+    target.mkdir(parents=True)
+    (settings.inbox_dir / "--NOT YET").mkdir()
+    monkeypatch.setattr(nas, "is_cifs_mounted", lambda path: True)
+    assert mounter.select_subpath("videos/2026") == "videos/2026"
+    assert mounter.inbox_path() == target
+    state_file = settings.data_dir / "nas_state.json"
+    assert state_file.is_file()
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state == {"share": "//192.168.1.10/share", "subpath": "videos/2026"}
+    # No credentials are ever written into the state file.
+    assert "password" not in state_file.read_text(encoding="utf-8").lower()
+
+    reloaded = NasMounter(settings, cred_dir=tmp_path / "shm")
+    assert reloaded.selected_subpath == "videos/2026"
+    assert reloaded.inbox_path() == target
+
+    with pytest.raises(NasError):
+        mounter.select_subpath("../escape")
+    with pytest.raises(NasError):
+        mounter.select_subpath("missing")
+    assert mounter.selected_subpath == "videos/2026"
+    assert mounter.select_subpath("") == ""
+    assert mounter.inbox_path() == settings.inbox_dir
 
 
 def test_friendly_mount_errors():

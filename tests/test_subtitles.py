@@ -156,16 +156,17 @@ def test_bilingual_srt_stacks_source_above_translation_each_wrapped():
         "一二三四五六七八",
         source_text="one two three four",
     )
-    wrap_cues([cue], cfg, "zh", source_language="en", bilingual=True)
+    wrap_cues([cue], cfg, "zh", source_language="en")
     assert len(cue.source_lines) == 2
     assert len(cue.lines) == 2
-    srt = format_srt([cue], bilingual=True)
+    srt = format_srt([cue], track="bilingual")
     block = srt.strip().split("\n")
     assert block[0] == "1"
     assert block[1] == "00:00:00,000 --> 00:00:02,000"
     body = block[2:]
     assert "\n".join(body) == "\n".join(cue.source_lines + cue.lines)
-    # Without the flag the SRT stays monolingual.
-    mono = format_srt([cue], bilingual=False)
-    assert "one two" not in mono
-    assert "\n".join(mono.strip().split("\n")[2:]) == "\n".join(cue.lines)
+    # Separate source and translation tracks stay monolingual.
+    source = format_srt([cue], track="source")
+    translation = format_srt([cue], track="translation")
+    assert "one two" in source and "一二三" not in source
+    assert "一二三" in translation and "one two" not in translation

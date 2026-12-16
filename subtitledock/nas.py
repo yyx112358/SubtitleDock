@@ -8,6 +8,7 @@ written to the database, environment, logs or the host filesystem.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -25,6 +26,31 @@ logger = logging.getLogger(__name__)
 _UNC_RE = re.compile(r"^//[^/\s]+/[^/]+(?:/[^/]*)*$")
 _SMB_VERS_RE = re.compile(r"^\d+(?:\.\d+)*$")
 _CONTROL_CHARS = ("\n", "\r", "\x00")
+
+
+def split_unc(unc: str) -> tuple[str, str]:
+    """Split a UNC path into ``(share_root, relative_subpath)``.
+
+    The SMB share root (``//server/share``) can be mounted once and browsed
+    in the web UI; the relative path selects the inbox subfolder inside it.
+    """
+    parts = [part for part in (unc or "").strip().replace("\\", "/").split("/") if part]
+    if len(parts) < 2:
+        return "", ""
+    return "//" + "/".join(parts[:2]), "/".join(parts[2:])
+
+
+def normalize_subpath(raw: str) -> str:
+    """Validate and normalize a folder path relative to the mounted share root."""
+    text = (raw or "").strip().replace("\\", "/").strip("/")
+    if not text:
+        return ""
+    if len(text) > 1024 or any(char in text for char in _CONTROL_CHARS):
+        raise NasError("文件夹路径无效。")
+    parts = text.split("/")
+    if len(parts) > 32 or any(part in {"", ".", ".."} for part in parts):
+        raise NasError("文件夹路径无效。")
+    return "/".join(parts)
 
 
 class NasError(SubtitleDockError):
@@ -76,7 +102,12 @@ def friendly_mount_error(stderr: str) -> str:
 class NasMounter:
     """Mount the configured SMB share at the inbox directory on demand."""
 
-    def __init__(self, settings: Settings, cred_dir: Path | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        cred_dir: Path | None = None,
+        state_path: Path | None = None,
+    ):
         self.settings = settings
         self._mountpoint = Path(settings.inbox_dir)
         if cred_dir is not None:
@@ -86,7 +117,11 @@ class NasMounter:
             # temp directory on hosts without /dev/shm (development/tests only).
             shm = Path("/dev/shm")
             self._cred_dir = shm if shm.is_dir() and os.access(shm, os.W_OK) else Path(tempfile.gettempdir())
+        self._state_path = (
+            Path(state_path) if state_path is not None else settings.data_dir / "nas_state.json"
+        )
         self._lock = threading.Lock()
+        self._subpath = self._load_selected_subpath()
 
     @property
     def required(self) -> bool:
@@ -97,13 +132,88 @@ class NasMounter:
         return self.settings.nas_unc.strip()
 
     @property
+    def share_root(self) -> str:
+        return split_unc(self.unc)[0]
+
+    @property
+    def default_subpath(self) -> str:
+        raw = split_unc(self.unc)[1]
+        try:
+            return normalize_subpath(raw)
+        except NasError:
+            return ""
+
+    @property
+    def selected_subpath(self) -> str:
+        return self._subpath
+
+    @property
     def vers(self) -> str:
         return (self.settings.nas_vers or "3.0").strip()
+
+    def _load_selected_subpath(self) -> str:
+        """Load the persisted inbox subfolder (never credentials)."""
+        if not self.required:
+            return ""
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return self.default_subpath
+        if not isinstance(data, dict) or data.get("share") != self.share_root:
+            return self.default_subpath
+        try:
+            return normalize_subpath(str(data.get("subpath", "")))
+        except NasError:
+            return self.default_subpath
+
+    def _save_selected_subpath(self) -> None:
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            temp = self._state_path.with_suffix(f".tmp-{secrets.token_hex(4)}")
+            temp.write_text(
+                json.dumps(
+                    {"share": self.share_root, "subpath": self._subpath},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(temp, self._state_path)
+        except OSError as exc:
+            logger.warning("cannot save NAS inbox selection: %s", exc)
+
+    def inbox_path(self) -> Path:
+        """Directory scanned as the inbox (selected NAS subfolder or local inbox)."""
+        if not self.required:
+            return self._mountpoint
+        relative = self._subpath
+        if not relative:
+            return self._mountpoint
+        return self._mountpoint.joinpath(*relative.split("/"))
 
     def mounted(self) -> bool:
         if not self.required:
             return False
         return is_cifs_mounted(self._mountpoint)
+
+    def select_subpath(self, raw: str) -> str:
+        """Select (and persist) a folder inside the mounted share as the inbox."""
+        if not self.required:
+            raise NasError("未配置 NAS_UNC，无需选择文件夹。")
+        normalized = normalize_subpath(raw)
+        with self._lock:
+            if not self.mounted():
+                raise NasError("NAS 尚未挂载，请先登录 NAS。")
+            target = self._mountpoint.joinpath(*normalized.split("/")) if normalized else self._mountpoint
+            if target.is_symlink() or not target.is_dir():
+                raise NasError("所选文件夹不存在或不是目录。")
+            try:
+                resolved = target.resolve()
+                resolved.relative_to(self._mountpoint.resolve())
+            except (OSError, ValueError) as exc:
+                raise NasError("文件夹路径无效。") from exc
+            self._subpath = normalized
+            self._save_selected_subpath()
+        return normalized
 
     def mount(
         self,
@@ -114,8 +224,8 @@ class NasMounter:
     ) -> None:
         if not self.required:
             raise NasError("未配置 NAS_UNC，无需挂载。")
-        unc = self.unc
-        if not _UNC_RE.match(unc) or any(char in unc for char in _CONTROL_CHARS):
+        unc = self.share_root
+        if not _UNC_RE.match(self.unc) or any(char in self.unc for char in _CONTROL_CHARS):
             raise NasError("NAS_UNC 格式无效，应类似 //192.168.1.10/共享名/目录。")
         username = _validate_field("用户名", (username or "").strip(), max_len=256)
         # Passwords may legitimately contain spaces; never strip or log them.

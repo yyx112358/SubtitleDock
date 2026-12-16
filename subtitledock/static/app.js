@@ -66,6 +66,33 @@ const ARTIFACT_LABELS = {
   transcript: "下载 JSON",
 };
 
+const TRACK_LABELS = {
+  source: "原文",
+  translation: "译文",
+  bilingual: "双语",
+};
+
+function trackLabel(artifact) {
+  if (!artifact || artifact.kind !== "subtitle") return "";
+  return TRACK_LABELS[artifact.track] || "";
+}
+
+function artifactDownloadLabel(artifact) {
+  if (artifact.kind === "subtitle") {
+    const label = trackLabel(artifact);
+    return label ? `下载${label} SRT` : "下载 SRT";
+  }
+  return ARTIFACT_LABELS[artifact.kind] || "下载文件";
+}
+
+function artifactViewLabel(artifact) {
+  if (artifact.kind === "subtitle") {
+    const label = trackLabel(artifact);
+    return label ? `查看${label}` : "查看字幕";
+  }
+  return artifact.kind === "transcript" ? "查看原文" : "查看";
+}
+
 const previewState = {
   token: 0,
   text: "",
@@ -74,6 +101,9 @@ const previewState = {
 };
 
 let health = null;
+let nasInfo = null;
+let editJobState = null;
+let nasFolderState = { path: "", parent: null };
 let uploading = false;
 let toastTimer = null;
 let refreshingJobs = false;
@@ -491,7 +521,6 @@ function collectOptions() {
     source_lang: $("#sourceLang").value,
     model: $("#modelSelect").value || null,
     vad_filter: $("#vadFilter").checked,
-    bilingual: Boolean($("#bilingual") && $("#bilingual").checked),
     preview_translation: Boolean($("#previewTranslation") && $("#previewTranslation").checked),
     mux: outputMode !== "sidecar",
     output_mode: outputMode,
@@ -515,7 +544,6 @@ function savePreferences() {
       if (key && (node.value || "").trim() !== "") asrPrefs[key] = node.value;
     }
     prefs.asr = asrPrefs;
-    prefs.bilingual = Boolean($("#bilingual") && $("#bilingual").checked);
     prefs.previewTranslation = Boolean(
       $("#previewTranslation") && $("#previewTranslation").checked
     );
@@ -549,8 +577,6 @@ function restorePreferences() {
     }
   }
   if (prefs.asr && typeof prefs.asr === "object") applyAsrValues(prefs.asr);
-  const bilingual = $("#bilingual");
-  if (bilingual && typeof prefs.bilingual === "boolean") bilingual.checked = prefs.bilingual;
   const previewTranslation = $("#previewTranslation");
   if (previewTranslation && typeof prefs.previewTranslation === "boolean") {
     previewTranslation.checked = prefs.previewTranslation;
@@ -589,7 +615,6 @@ function initPreferences() {
   };
   for (const selector of Object.values(PREF_FIELDS)) bind(selector);
   bind("#modelSelect");
-  bind("#bilingual");
   bind("#previewTranslation");
   bind("#skipProcessed");
   for (const node of asrInputNodes()) {
@@ -677,6 +702,7 @@ async function loadHealth() {
 
 async function loadInbox() {
   const list = $("#inboxList");
+  renderNasFolder();
   try {
     const files = await apiFetch("/api/inbox");
     renderInbox(files);
@@ -689,7 +715,14 @@ function renderInbox(files) {
   const list = $("#inboxList");
   list.replaceChildren();
   if (!files || files.length === 0) {
-    list.append(el("div", "row empty", "本地视频文件夹为空。放入视频或调整 INBOX_HOST_PATH 后点“刷新”。"));
+    const nasMode = Boolean(nasInfo && nasInfo.required);
+    const emptyText =
+      nasMode && nasInfo.inbox_exists === false
+        ? "当前 NAS 文件夹不存在，请点击“选择文件夹”重新选择有效目录。"
+        : nasMode
+          ? "当前 NAS 文件夹为空。可点击“选择文件夹”切换目录，或点“刷新”重试。"
+          : "本地视频文件夹为空。放入视频或调整 INBOX_HOST_PATH 后点“刷新”。";
+    list.append(el("div", "row empty", emptyText));
     return;
   }
   for (const file of files) {
@@ -1142,12 +1175,13 @@ async function openArtifactPreview(job, artifact) {
   previewState.text = "";
   previewState.artifact = artifact;
   previewState.job = job;
-  $("#previewTitle").textContent = `${isSubtitle ? "字幕预览" : "原文转写"} · ${artifact.name}`;
+  const track = trackLabel(artifact);
+  $("#previewTitle").textContent = `${isSubtitle ? (track ? `${track}字幕` : "字幕") : "原文转写"} · ${artifact.name}`;
   $("#previewSub").textContent = `${job.input_name} · ${formatBytes(artifact.size)}`;
   const download = $("#previewDownload");
   download.href = artifact.url;
   download.download = artifact.name;
-  download.textContent = isSubtitle ? "下载 SRT" : "下载 JSON";
+  download.textContent = isSubtitle ? (track ? `下载${track} SRT` : "下载 SRT") : "下载 JSON";
   const body = $("#previewBody");
   body.textContent = "加载中…";
   body.classList.add("loading");
@@ -1256,13 +1290,15 @@ function jobStructureKey(job) {
     job.translated,
     job.error,
     job.warnings || [],
-    (job.artifacts || []).map((artifact) => [artifact.name, artifact.kind, artifact.size]),
+    (job.artifacts || []).map((artifact) => [artifact.name, artifact.kind, artifact.size, artifact.track || ""]),
     job.params.target_lang,
     job.params.source_lang,
     job.params.model,
     job.params.vad_filter,
     job.params.output_mode,
     job.params.mux,
+    job.params.glossary,
+    job.params.preview_translation,
     job.params.asr || {},
     job.input_name,
   ]);
@@ -1419,19 +1455,24 @@ function renderJob(job, queueRank) {
       const view = el(
         "button",
         "small preview-btn",
-        artifact.kind === "subtitle" ? "查看字幕" : "查看原文"
+        artifactViewLabel(artifact)
       );
       view.type = "button";
       view.title = `在悬浮窗口中查看 ${artifact.name}，可复制或下载`;
       view.addEventListener("click", () => openArtifactPreview(job, artifact));
       actions.append(view);
     }
-    const link = el("a", "download-link", ARTIFACT_LABELS[artifact.kind] || "下载文件");
+    const link = el("a", "download-link", artifactDownloadLabel(artifact));
     link.href = artifact.url;
     link.download = artifact.name;
     link.title = `${artifact.name}（${formatBytes(artifact.size)}）`;
     actions.append(link);
   }
+  const edit = el("button", "small", "调整选项");
+  edit.type = "button";
+  edit.title = "修改该任务的选项；运行中保存后会重启受影响阶段";
+  edit.addEventListener("click", () => openEditJob(job));
+  actions.append(edit);
   if (job.status === "done" || job.status === "failed" || job.status === "canceled") {
     const remove = el("button", "small danger", "删除");
     remove.type = "button";
@@ -1519,6 +1560,8 @@ function updateJobsHeader(jobs) {
   if (stopAll) stopAll.disabled = counts.queued + counts.running === 0;
   const clearFailed = $("#clearFailedBtn");
   if (clearFailed) clearFailed.disabled = counts.failed === 0;
+  const clearCanceled = $("#clearCanceledBtn");
+  if (clearCanceled) clearCanceled.disabled = counts.canceled === 0;
 }
 
 async function refreshJobs() {
@@ -1644,6 +1687,33 @@ async function clearFailedJobs(button) {
   }
 }
 
+async function clearCanceledJobs(button) {
+  const canceled = lastJobsSnapshot.filter((job) => job.status === "canceled");
+  if (canceled.length === 0) {
+    showToast("当前没有已取消的任务");
+    return;
+  }
+  const confirmed = await askConfirm({
+    title: "清空已取消任务",
+    message: `将清空全部 ${canceled.length} 个已取消任务。\n已取消记录及其临时输出会被删除，可重新提交需要的视频。`,
+    confirmText: "清空已取消",
+    danger: true,
+  });
+  if (!confirmed) return;
+  button.disabled = true;
+  const oldText = button.textContent;
+  button.textContent = "清空中…";
+  try {
+    const data = await apiFetch("/api/jobs/clear-canceled", { method: "POST" });
+    showToast(`已清空 ${data.deleted} 个已取消任务`, "success");
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    button.textContent = oldText;
+    await refreshJobs();
+  }
+}
+
 async function fetchNasStatus() {
   const response = await fetch("/api/nas/status", { cache: "no-store" });
   let data = null;
@@ -1654,6 +1724,325 @@ async function fetchNasStatus() {
   }
   if (!response.ok) throw new Error(errorDetail(data, response.status));
   return data;
+}
+
+function nasShareDisplay(info) {
+  if (!info || !info.required) return "本地视频文件夹（INBOX_HOST_PATH）";
+  const root = info.share_root || info.unc || "";
+  const rel = info.inbox_relative || "";
+  return rel ? `${root}/${rel}` : `${root}/`;
+}
+
+function renderNasFolder() {
+  const pathNode = $("#inboxFolderPath");
+  if (pathNode) pathNode.textContent = nasShareDisplay(nasInfo);
+  const button = $("#nasFolderBtn");
+  if (button) button.classList.toggle("hidden", !(nasInfo && nasInfo.required));
+}
+
+async function refreshNasInfo() {
+  try {
+    nasInfo = await fetchNasStatus();
+    renderNasFolder();
+  } catch (err) {
+    /* keep previous info when a transient refresh fails */
+  }
+}
+
+async function loadNasFolder(path) {
+  const list = $("#nasFolderList");
+  const status = $("#nasFolderStatus");
+  const current = $("#nasFolderCurrent");
+  const up = $("#nasFolderUp");
+  if (status) status.textContent = "加载中…";
+  if (list) list.replaceChildren(el("div", "folder-empty", "正在读取文件夹…"));
+  try {
+    const data = await apiFetch(`/api/nas/dirs?path=${encodeURIComponent(path || "")}`);
+    nasFolderState = { path: data.path || "", parent: data.parent ?? null };
+    const root = (nasInfo && (nasInfo.share_root || nasInfo.unc)) || "";
+    if (current) current.textContent = data.path ? `${root}/${data.path}` : `${root}/`;
+    if (up) up.disabled = data.parent === null || data.parent === undefined;
+    if (!list) return;
+    list.replaceChildren();
+    if (!data.dirs || data.dirs.length === 0) {
+      list.append(el("div", "folder-empty", "此文件夹下没有子文件夹，可直接选择当前文件夹。"));
+    } else {
+      for (const dir of data.dirs) {
+        const row = el("button", "folder-row");
+        row.type = "button";
+        row.append(el("span", "folder-icon", "📁"), el("span", "", dir.name));
+        row.title = dir.path;
+        row.addEventListener("click", () => loadNasFolder(dir.path));
+        list.append(row);
+      }
+    }
+    if (status) status.textContent = "";
+  } catch (err) {
+    if (path) {
+      // A persisted/configured path may no longer exist on the NAS; fall back
+      // to the share root instead of leaving the picker unusable.
+      await loadNasFolder("");
+      return;
+    }
+    if (list) list.replaceChildren(el("div", "folder-empty", `无法读取文件夹：${err.message}`));
+    if (status) status.textContent = "";
+  }
+}
+
+async function openNasFolderPicker() {
+  if (!nasInfo || !nasInfo.required) return;
+  const overlay = $("#nasFolderOverlay");
+  if (!overlay) return;
+  overlay.classList.remove("hidden");
+  const start = nasInfo.inbox_exists === false ? "" : nasInfo.inbox_relative || "";
+  await loadNasFolder(start);
+}
+
+function closeNasFolderPicker() {
+  const overlay = $("#nasFolderOverlay");
+  if (overlay) overlay.classList.add("hidden");
+}
+
+async function chooseNasFolder() {
+  const button = $("#nasFolderSelect");
+  if (button) button.disabled = true;
+  try {
+    const data = await apiFetch("/api/nas/inbox", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: nasFolderState.path || "" }),
+    });
+    if (nasInfo) {
+      nasInfo.inbox_relative = data.inbox_relative || "";
+      nasInfo.inbox_exists = true;
+    }
+    renderNasFolder();
+    closeNasFolderPicker();
+    showToast(`已切换收件箱文件夹：${data.inbox_relative || "共享根目录"}`, "success");
+    await loadInbox();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Per-job option editor                                               */
+/* ------------------------------------------------------------------ */
+
+function copySelectOptions(sourceSelector, targetSelector) {
+  const source = $(sourceSelector);
+  const target = $(targetSelector);
+  if (!source || !target) return;
+  target.replaceChildren(
+    ...Array.from(source.options).map((option) => {
+      const node = el("option", "", option.textContent);
+      node.value = option.value;
+      return node;
+    })
+  );
+}
+
+function fillEditModelSelect(selectedModel) {
+  const select = $("#editModelSelect");
+  if (!select) return;
+  const options = [...MODEL_OPTIONS];
+  if (selectedModel && !options.some(([value]) => value === selectedModel)) {
+    options.unshift([selectedModel, `${selectedModel}（当前/自定义）`]);
+  }
+  select.replaceChildren(
+    ...options.map(([value, label]) => {
+      const option = el("option", "", label);
+      option.value = value;
+      return option;
+    })
+  );
+  select.value = selectedModel || (health ? health.asr_model : "") || "large-v3";
+}
+
+function editAsrInputNodes() {
+  return Array.from(document.querySelectorAll("[data-edit-asr-key]"));
+}
+
+function applyEditAsrValues(values) {
+  const source = values && typeof values === "object" ? values : {};
+  for (const node of editAsrInputNodes()) {
+    const value = source[node.dataset.editAsrKey];
+    node.value = value === undefined || value === null ? "" : String(value);
+  }
+}
+
+function updateEditAsrPlaceholders() {
+  const defaults = (health && health.asr_options) || {};
+  for (const node of editAsrInputNodes()) {
+    const value = defaults[node.dataset.editAsrKey];
+    node.placeholder =
+      value !== undefined && value !== null && node.dataset.editAsrKey !== "initial_prompt"
+        ? `服务端默认 ${value}`
+        : "";
+  }
+}
+
+function collectEditAsrOptions() {
+  const result = {};
+  for (const node of editAsrInputNodes()) {
+    const key = node.dataset.editAsrKey;
+    if (!key) continue;
+    const raw = (node.value || "").trim();
+    if (raw === "") continue;
+    if (key === "initial_prompt") {
+      result[key] = raw;
+      continue;
+    }
+    const value = Number(raw);
+    if (Number.isFinite(value)) result[key] = value;
+  }
+  return result;
+}
+
+function collectEditOptions() {
+  const outputMode = $("#editOutputMode").value;
+  return {
+    target_lang: $("#editTargetLang").value,
+    source_lang: $("#editSourceLang").value,
+    model: $("#editModelSelect").value || null,
+    vad_filter: $("#editVadFilter").checked,
+    preview_translation: $("#editPreviewTranslation").checked,
+    mux: outputMode !== "sidecar",
+    output_mode: outputMode,
+    glossary: $("#editGlossary").value.trim(),
+    asr: collectEditAsrOptions(),
+  };
+}
+
+function initEditJobDialog() {
+  copySelectOptions("#targetLang", "#editTargetLang");
+  copySelectOptions("#sourceLang", "#editSourceLang");
+  copySelectOptions("#outputMode", "#editOutputMode");
+  const template = document.querySelector("#advancedAsr");
+  const body = $("#editAdvancedBody");
+  if (template && body) {
+    const clone = template.cloneNode(true);
+    clone.removeAttribute("id");
+    clone.querySelectorAll("[id]").forEach((node) => node.removeAttribute("id"));
+    clone.querySelectorAll("[data-asr-key]").forEach((node) => {
+      node.dataset.editAsrKey = node.dataset.asrKey;
+      node.removeAttribute("data-asr-key");
+      node.value = "";
+      node.removeAttribute("placeholder");
+    });
+    const actions = clone.querySelector(".advanced-actions");
+    if (actions) actions.remove();
+    const intro = clone.querySelector(".advanced-intro");
+    if (intro) intro.textContent = "只修改本任务的识别参数，留空则使用服务端默认值；与识别无关的选项修改不会重跑语音识别。";
+    body.replaceChildren(clone);
+  }
+  const form = $("#editJobForm");
+  if (form) form.addEventListener("submit", submitEditJob);
+  const close = () => closeEditJob();
+  const closeBtn = $("#editJobClose");
+  if (closeBtn) closeBtn.addEventListener("click", close);
+  const cancelBtn = $("#editJobCancel");
+  if (cancelBtn) cancelBtn.addEventListener("click", close);
+  const overlay = $("#editJobOverlay");
+  if (overlay) {
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) close();
+    });
+  }
+}
+
+function editEffectHint(job) {
+  if (job.status === "running") {
+    return "任务正在运行：保存后会中断，并从受影响的阶段重启；已提取的音频及未受影响的识别/翻译检查点会复用。";
+  }
+  if (job.status === "queued") return "任务正在排队：保存后按新选项执行。";
+  if (job.status === "done") return "任务已完成：修改会影响结果的选项会以新参数重新处理；仅修改“实时译文预览”不会重跑。";
+  return `任务${STATUS_LABELS[job.status] || ""}：保存后将以新选项重新加入队列。`;
+}
+
+function openEditJob(job) {
+  const overlay = $("#editJobOverlay");
+  if (!overlay) return;
+  editJobState = { jobId: job.id, job };
+  $("#editJobSub").textContent = `${job.input_name} · 当前状态：${STATUS_LABELS[job.status] || job.status} · 阶段：${STAGE_LABELS[job.stage] || job.stage}`;
+  $("#editTargetLang").value = job.params.target_lang || "zh";
+  $("#editSourceLang").value = job.params.source_lang || "auto";
+  fillEditModelSelect(job.params.model || (health ? health.asr_model : "") || "large-v3");
+  const outputMode = job.params.output_mode || (job.params.mux ? "mp4" : "sidecar");
+  $("#editOutputMode").value = outputMode;
+  $("#editVadFilter").checked =
+    job.params.vad_filter !== null && job.params.vad_filter !== undefined
+      ? Boolean(job.params.vad_filter)
+      : Boolean(health && health.asr_vad_filter);
+  $("#editPreviewTranslation").checked =
+    job.params.preview_translation !== null && job.params.preview_translation !== undefined
+      ? Boolean(job.params.preview_translation)
+      : Boolean(health && health.preview_translation !== false);
+  $("#editGlossary").value = job.params.glossary || "";
+  applyEditAsrValues(job.params.asr || {});
+  updateEditAsrPlaceholders();
+  $("#editJobHint").textContent = editEffectHint(job);
+  $("#editJobSave").disabled = false;
+  $("#editJobSave").textContent = "保存并应用";
+  overlay.classList.remove("hidden");
+  window.setTimeout(() => $("#editTargetLang")?.focus(), 0);
+}
+
+function closeEditJob() {
+  const overlay = $("#editJobOverlay");
+  if (overlay) overlay.classList.add("hidden");
+  editJobState = null;
+}
+
+async function submitEditJob(event) {
+  event.preventDefault();
+  const state = editJobState;
+  if (!state) return;
+  const current = lastJobsSnapshot.find((job) => job.id === state.jobId) || state.job;
+  let message = editEffectHint(current);
+  if (current.status === "running") {
+    message += "\n继续保存并应用新选项？";
+  } else if (current.status === "queued") {
+    message += "\n继续保存并应用新选项？";
+  } else if (current.status === "done") {
+    message += "\n继续保存并应用新选项？";
+  } else {
+    message += "\n继续保存并重新入队？";
+  }
+  const confirmed = await askConfirm({
+    title: "调整任务选项",
+    message,
+    confirmText: "保存并应用",
+  });
+  if (!confirmed) return;
+  const options = collectEditOptions();
+  const save = $("#editJobSave");
+  if (save) {
+    save.disabled = true;
+    save.textContent = "保存中…";
+  }
+  try {
+    const updated = await apiFetch(`/api/jobs/${encodeURIComponent(state.jobId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ options }),
+    });
+    let toast = "选项已保存";
+    if (updated.status === "running") toast = "选项已保存，正在重启受影响阶段";
+    else if (updated.status === "queued" && current.status !== "queued") toast = "选项已保存并重新加入队列";
+    else if (updated.status === "queued") toast = "排队中的选项已更新";
+    showToast(toast, "success");
+    closeEditJob();
+    await refreshJobs();
+  } catch (err) {
+    showToast(err.message);
+    if (save) {
+      save.disabled = false;
+      save.textContent = "保存并应用";
+    }
+  }
 }
 
 async function handleNasLocked() {
@@ -1674,11 +2063,13 @@ async function handleNasLocked() {
 
 function showNasLogin(info) {
   nasLocked = true;
+  nasInfo = info;
   const overlay = $("#nasLogin");
   const unc = $("#nasUnc");
-  if (unc) unc.textContent = info.unc || "";
+  if (unc) unc.textContent = info.share_root || info.unc || "";
   const vers = $("#nasVers");
   if (vers && !vers.value) vers.value = info.vers || "3.0";
+  renderNasFolder();
   document.body.classList.remove("nas-checking");
   document.body.classList.add("nas-locked");
   overlay.classList.remove("hidden");
@@ -1723,7 +2114,9 @@ async function handleNasLogin(event) {
     });
     if (!data || !data.mounted) throw new Error("挂载未完成");
     $("#nasPassword").value = "";
+    nasInfo = Object.assign({}, nasInfo || {}, data, { required: true, mounted: true });
     hideNasLogin();
+    await refreshNasInfo();
     showToast("NAS 挂载成功", "success");
     await startApp();
   } catch (err) {
@@ -1763,12 +2156,39 @@ async function startApp() {
 async function init() {
   initConfirmDialog();
   initPreviewWindow();
+  initEditJobDialog();
   $("#nasLoginForm").addEventListener("submit", handleNasLogin);
   $("#jobForm").addEventListener("submit", handleUpload);
   $("#inboxRefresh").addEventListener("click", loadInbox);
   $("#batchBtn").addEventListener("click", (event) => submitBatch(event.currentTarget));
   $("#stopAllBtn").addEventListener("click", (event) => stopAllJobs(event.currentTarget));
   $("#clearFailedBtn").addEventListener("click", (event) => clearFailedJobs(event.currentTarget));
+  $("#clearCanceledBtn").addEventListener("click", (event) => clearCanceledJobs(event.currentTarget));
+  $("#nasFolderBtn").addEventListener("click", openNasFolderPicker);
+  $("#nasFolderClose").addEventListener("click", closeNasFolderPicker);
+  $("#nasFolderCancel").addEventListener("click", closeNasFolderPicker);
+  $("#nasFolderSelect").addEventListener("click", chooseNasFolder);
+  $("#nasFolderUp").addEventListener("click", () => {
+    if (nasFolderState.parent === null || nasFolderState.parent === undefined) return;
+    loadNasFolder(nasFolderState.parent);
+  });
+  $("#nasFolderRoot").addEventListener("click", () => loadNasFolder(""));
+  const folderOverlay = $("#nasFolderOverlay");
+  folderOverlay.addEventListener("click", (event) => {
+    if (event.target === folderOverlay) closeNasFolderPicker();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    const confirmOverlay = $("#confirmOverlay");
+    if (confirmOverlay && !confirmOverlay.classList.contains("hidden")) return;
+    const folder = $("#nasFolderOverlay");
+    if (folder && !folder.classList.contains("hidden")) {
+      closeNasFolderPicker();
+      return;
+    }
+    const edit = $("#editJobOverlay");
+    if (edit && !edit.classList.contains("hidden")) closeEditJob();
+  });
 
   let nas = null;
   try {
@@ -1777,6 +2197,8 @@ async function init() {
     document.body.classList.remove("nas-checking");
     showToast(`无法连接后端服务：${err.message}`);
   }
+  nasInfo = nas;
+  renderNasFolder();
   if (nas && nas.required && !nas.mounted) {
     showNasLogin(nas);
     return;

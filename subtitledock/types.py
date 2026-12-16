@@ -44,6 +44,8 @@ class Artifact:
     name: str
     kind: str
     size: int = 0
+    # For subtitle artifacts: "source", "translation" or "bilingual".
+    track: str = ""
 
 
 @dataclass

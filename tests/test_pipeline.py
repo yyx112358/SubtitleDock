@@ -110,6 +110,9 @@ def test_pipeline_with_fake_asr_and_translator_muxes_soft_subtitles(
 
     output_info = probe_media(mp4)
     assert output_info.has_video and output_info.has_audio
+    assert output_info.subtitle_streams == 3
+    track_titles = " ".join(track.title for track in output_info.subtitle_tracks)
+    assert "原文" in track_titles and "译文" in track_titles and "双语" in track_titles
 
 
 def passed_stage(reports, stage):
@@ -502,17 +505,25 @@ def test_pipeline_bilingual_srt_contains_source_and_translation(
     output_dir = tmp_path / "bilingual-output"
     result = pipeline.run_pipeline(
         sample_video,
-        JobParams(target_lang="zh", source_lang="en", mux=False, bilingual=True),
+        JobParams(target_lang="zh", source_lang="en", mux=False),
         settings,
         tmp_path / "bilingual-work",
         output_dir,
         lambda *args, **kwargs: None,
         lambda: None,
     )
-    srt_path = output_dir / "sample video.zh.srt"
-    assert srt_path.is_file()
-    text = srt_path.read_text(encoding="utf-8")
-    assert "Hello world\n你好，世界" in text
+    translation_srt = output_dir / "sample video.zh.srt"
+    source_srt = output_dir / "sample video.en.srt"
+    bilingual_srt = output_dir / "sample video.zh.bilingual.srt"
+    assert translation_srt.is_file() and source_srt.is_file() and bilingual_srt.is_file()
+    assert "Hello world" in source_srt.read_text(encoding="utf-8")
+    assert "Hello world" not in translation_srt.read_text(encoding="utf-8")
+    assert "你好，世界" in translation_srt.read_text(encoding="utf-8")
+    assert "Hello world\n你好，世界" in bilingual_srt.read_text(encoding="utf-8")
+    subtitle_tracks = {
+        artifact.track for artifact in result.artifacts if artifact.kind == "subtitle"
+    }
+    assert subtitle_tracks == {"source", "translation", "bilingual"}
     assert result.translated is True
 
 
@@ -648,7 +659,9 @@ def test_pipeline_replace_embeds_subtitle_and_atomically_replaces_original(
     assert video.is_file()
     replaced_info = probe_media(video)
     assert replaced_info.has_video and replaced_info.has_audio
-    assert replaced_info.subtitle_streams == original_info.subtitle_streams + 1
+    assert replaced_info.subtitle_streams == original_info.subtitle_streams + 3
+    titles = " ".join(track.title for track in replaced_info.subtitle_tracks)
+    assert "原文" in titles and "译文" in titles and "双语" in titles
     assert any("SubtitleDock" in track.title for track in replaced_info.subtitle_tracks)
     assert result.result_size == video.stat().st_size
     assert result.result_mtime_ns == video.stat().st_mtime_ns
@@ -668,7 +681,7 @@ def test_pipeline_replace_embeds_subtitle_and_atomically_replaces_original(
         lambda: None,
     )
     rerun_info = probe_media(video)
-    assert rerun_info.subtitle_streams == original_info.subtitle_streams + 1
+    assert rerun_info.subtitle_streams == original_info.subtitle_streams + 3
     assert not list(nas_dir.glob(".*subtitledock-tmp-*"))
 
 

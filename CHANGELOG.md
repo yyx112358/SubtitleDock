@@ -2,6 +2,20 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，版本号遵循 SemVer。
 
+## [Unreleased]
+
+### Added
+
+- 多条字幕轨：已翻译视频固定生成并输出原文、译文、双语三份 SRT；`mp4`/`replace` 内嵌三条软字幕轨（默认译文轨），未翻译时仅生成原文轨。
+- 单任务“调整选项”：支持修改语言、模型、输出模式、VAD、实时预览、术语表与高级识别参数；运行中修改会从受影响阶段重启并复用音频/转录/翻译缓存，终态任务保存后重新入队。
+- 清空已取消任务按钮与 `/api/jobs/clear-canceled` 接口。
+- NAS 登录后可逐级浏览共享目录并选择收件箱文件夹（`/api/nas/dirs`、`/api/nas/inbox`），选择结果持久化到本地状态文件。
+
+### Changed
+
+- 移除逐任务“双语字幕”开关，改为始终输出三轨；`JobParams.bilingual` 与批处理 `--bilingual` 移除。
+- NAS 挂载改为挂载共享根，默认收件箱子路径仍取自 `NAS_UNC`。
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

@@ -13,6 +13,14 @@ class JobCancelled(SubtitleDockError):
     """Raised cooperatively when a running job is cancelled."""
 
 
+class JobRestart(JobCancelled):
+    """Raised cooperatively when a running job's options changed.
+
+    Subclasses JobCancelled so every cancellation-aware stage propagates it
+    without treating the interruption as a failure or fallback.
+    """
+
+
 class JobActiveError(SubtitleDockError):
     """Raised when an operation is refused because a job is still active."""
 

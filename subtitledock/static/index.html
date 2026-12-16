@@ -75,13 +75,10 @@
               发现字幕缺句时请取消勾选后重试；当前默认关闭。
             </span>
           </label>
-          <label class="vad-toggle">
-            <input type="checkbox" id="bilingual">
-            <span>
-              <strong>双语字幕</strong>：每条字幕同时输出原文和译文（原文在上、译文在下，各最多 2 行，共最多 4 行）。
-              仅目标语言与源语言不同时生效。
-            </span>
-          </label>
+          <p class="hint">
+            <strong>字幕轨道</strong>：已翻译的视频会同时生成并输出三条字幕轨——原文、译文、双语（原文在上、译文在下，各最多 2 行）；
+            源语言与目标语言相同时只生成原文一条。
+          </p>
           <label class="vad-toggle">
             <input type="checkbox" id="previewTranslation" checked>
             <span>
@@ -246,13 +243,16 @@
           </div>
         </div>
         <p class="hint">
-          在 <code>.env</code> 中用 <code>INBOX_HOST_PATH</code> 指向主机上的视频目录
-          （默认是项目下的 <code>./inbox</code>，Windows 示例 <code>D:/Videos</code>），
-          重新运行 <code>scripts\start.cmd</code> 后这里会直接列出文件。
-          处理时不会上传或复制原视频；“仅字幕”和回退模式会把 SRT 放在原视频同目录，
-          “内嵌并替换原视频”成功后不会留下 SRT 文件。
-          “批量处理全部”会递归扫描该文件夹下的子目录，并提交所有视频。
+          本地模式通过 <code>.env</code> 中的 <code>INBOX_HOST_PATH</code>（或启动参数 <code>--inbox-path</code>）指定视频目录；
+          NAS 模式登录后可点击“选择文件夹”切换共享内的任意目录。处理时不会上传或复制原视频；
+          “仅字幕”和回退模式会把 SRT 放在原视频同目录，“内嵌并替换原视频”成功后不会留下 SRT 文件。
+          “批量处理全部”会递归扫描当前文件夹下的子目录，并提交所有视频。
         </p>
+        <div class="inbox-folder-bar" id="inboxFolderBar">
+          <span class="inbox-folder-label">当前文件夹</span>
+          <code id="inboxFolderPath">-</code>
+          <button type="button" class="ghost compact hidden" id="nasFolderBtn">选择文件夹</button>
+        </div>
         <label class="vad-toggle">
           <input type="checkbox" id="skipProcessed" checked>
           <span>
@@ -269,6 +269,7 @@
           <div class="section-actions">
             <span class="muted" id="jobsSummary"></span>
             <span class="muted" id="jobsUpdated"></span>
+            <button type="button" class="ghost" id="clearCanceledBtn" title="删除全部已取消任务的记录与临时输出">清空已取消</button>
             <button type="button" class="ghost" id="clearFailedBtn" title="删除全部失败任务的记录与临时输出">清空失败</button>
             <button type="button" class="danger compact" id="stopAllBtn" title="停止所有排队中和运行中的任务">全部停止</button>
           </div>
@@ -314,11 +315,10 @@
         <span class="nas-badge">SubtitleDock</span>
         <h2 id="nasLoginTitle">登录 NAS</h2>
         <p class="nas-desc">
-          Docker 已启动，但 <code>/inbox</code> 尚未挂载到 Samba 共享。
-          请输入 NAS 账号完成挂载后进入任务页面。
+          请输入 NAS 账号完成共享挂载。挂载后可在任务页面选择要处理的文件夹。
         </p>
       </div>
-      <p class="nas-path">挂载路径：<code id="nasUnc"></code></p>
+      <p class="nas-path">共享路径：<code id="nasUnc"></code></p>
       <label class="nas-field">
         <span>用户名</span>
         <input id="nasUsername" name="username" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" required>
@@ -345,6 +345,84 @@
       <p class="nas-privacy">
         用户名和密码仅用于本次在容器内挂载共享，不会写入数据库、Docker 配置或宿主机文件；容器重启后需重新输入。
       </p>
+    </form>
+  </div>
+
+  <div id="nasFolderOverlay" class="confirm-overlay folder-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="nasFolderTitle">
+    <div class="folder-box">
+      <div class="folder-head">
+        <div>
+          <h3 id="nasFolderTitle">选择视频文件夹</h3>
+          <p class="folder-path" id="nasFolderCurrent"></p>
+        </div>
+        <button type="button" class="ghost preview-close" id="nasFolderClose" aria-label="关闭" title="关闭">×</button>
+      </div>
+      <div class="folder-toolbar">
+        <button type="button" class="ghost compact" id="nasFolderUp">上一级</button>
+        <button type="button" class="ghost compact" id="nasFolderRoot">共享根目录</button>
+        <span class="muted" id="nasFolderStatus"></span>
+      </div>
+      <div class="folder-list" id="nasFolderList"></div>
+      <div class="confirm-actions">
+        <button type="button" class="ghost" id="nasFolderCancel">取消</button>
+        <button type="button" class="primary" id="nasFolderSelect">选择当前文件夹</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="editJobOverlay" class="confirm-overlay edit-job-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="editJobTitle">
+    <form class="edit-job-box" id="editJobForm" autocomplete="off">
+      <div class="edit-job-head">
+        <div>
+          <h3 id="editJobTitle">调整任务选项</h3>
+          <p class="edit-job-sub" id="editJobSub"></p>
+        </div>
+        <button type="button" class="ghost preview-close" id="editJobClose" aria-label="关闭" title="关闭">×</button>
+      </div>
+      <div class="edit-job-body">
+        <div class="options-grid">
+          <label class="field">
+            <span>目标语言</span>
+            <select id="editTargetLang"></select>
+          </label>
+          <label class="field">
+            <span>源语言</span>
+            <select id="editSourceLang"></select>
+          </label>
+          <label class="field">
+            <span>识别模型</span>
+            <select id="editModelSelect"></select>
+          </label>
+          <label class="field">
+            <span>输出方式</span>
+            <select id="editOutputMode"></select>
+          </label>
+        </div>
+        <label class="vad-toggle">
+          <input type="checkbox" id="editVadFilter">
+          <span><strong>跳过静音段（VAD）</strong>：识别更快，但可能漏掉背景音乐下的轻声对话。</span>
+        </label>
+        <label class="vad-toggle">
+          <input type="checkbox" id="editPreviewTranslation">
+          <span><strong>识别中实时译文预览</strong>：关闭可减少翻译 Token 消耗和识别停顿。</span>
+        </label>
+        <details class="glossary-box">
+          <summary>术语表（可选）</summary>
+          <textarea id="editGlossary" rows="3" placeholder="每行一条，例如：&#10;Frieren=Frieren"></textarea>
+        </details>
+        <details class="advanced-box" id="editAdvancedAsr">
+          <summary>
+            <span class="advanced-summary-main">高级识别参数</span>
+            <span class="advanced-summary-sub">留空使用服务端默认值</span>
+          </summary>
+          <div class="advanced-body" id="editAdvancedBody"></div>
+        </details>
+        <p class="hint" id="editJobHint"></p>
+      </div>
+      <div class="confirm-actions edit-job-actions">
+        <button type="button" class="ghost" id="editJobCancel">取消</button>
+        <button type="submit" class="primary" id="editJobSave">保存并应用</button>
+      </div>
     </form>
   </div>
 

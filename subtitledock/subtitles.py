@@ -442,14 +442,13 @@ def wrap_cues(
     language: str,
     *,
     source_language: str | None = None,
-    bilingual: bool = False,
 ) -> None:
     width = cfg.width(language)
     source_width = cfg.width(source_language or language)
     for cue in cues:
         lines, _ = wrap_text(cue.text, width, cfg.max_lines)
         cue.lines = lines
-        if bilingual and cue.source_text:
+        if cue.source_text:
             source_lines, _ = wrap_text(cue.source_text, source_width, cfg.max_lines)
             cue.source_lines = source_lines
         else:
@@ -513,16 +512,22 @@ def _srt_time(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
 
-def format_srt(cues: list[Cue], *, bilingual: bool = False) -> str:
+def format_srt(cues: list[Cue], *, track: str = "translation") -> str:
+    """Render SRT for one track: source, translation or bilingual."""
+    if track not in {"source", "translation", "bilingual"}:
+        raise ValueError(f"unknown subtitle track: {track}")
     blocks: list[str] = []
     number = 1
     for cue in cues:
-        raw_lines = cue.lines or [cue.text]
+        if track == "source":
+            raw_lines = cue.source_lines or [cue.source_text or cue.text]
+        else:
+            raw_lines = cue.lines or [cue.text]
         lines = [normalize_text(line) for line in raw_lines]
         lines = [line for line in lines if line]
         if not lines:
             continue
-        if bilingual and cue.source_text and cue.source_text != cue.text:
+        if track == "bilingual" and cue.source_text and cue.source_text != cue.text:
             raw_source = cue.source_lines or [cue.source_text]
             source_lines = [normalize_text(line) for line in raw_source]
             lines = [line for line in source_lines if line] + lines

@@ -334,15 +334,26 @@ def test_clear_failed_endpoint(settings):
 
 
 class _FakeMounter:
-    def __init__(self, required: bool = True):
+    def __init__(self, required: bool = True, settings=None):
         self.required = required
         self.unc = "//192.168.1.10/share/--NOT YET" if required else ""
+        self.share_root = "//192.168.1.10/share" if required else ""
         self.vers = "3.0" if required else ""
+        self.inbox_relative = "--NOT YET" if required else ""
+        self.inbox_exists = True
+        self._inbox_dir = settings.inbox_dir if settings is not None else None
         self.mounted_state = False
         self.calls: list[tuple] = []
 
     def mounted(self) -> bool:
         return self.mounted_state
+
+    def inbox_path(self):
+        return self._inbox_dir
+
+    @property
+    def selected_subpath(self):
+        return self.inbox_relative
 
     def mount(self, username, password, domain="", vers=None):
         from subtitledock.nas import NasError
@@ -357,7 +368,7 @@ def test_nas_login_gate_and_unlock(settings):
     settings.ensure_dirs()
     settings.nas_unc = "//192.168.1.10/share/--NOT YET"
     (settings.inbox_dir / "sample.mp4").write_bytes(b"x")
-    mounter = _FakeMounter()
+    mounter = _FakeMounter(settings=settings)
     manager = JobManager(settings, runner=_runner)
     app = create_app(settings=settings, manager=manager, mounter=mounter)
     with TestClient(app) as client:
@@ -407,7 +418,7 @@ def test_nas_login_gate_and_unlock(settings):
 def test_nas_not_configured_has_no_login_gate(settings):
     settings.ensure_dirs()
     settings.nas_unc = ""
-    mounter = _FakeMounter(required=False)
+    mounter = _FakeMounter(required=False, settings=settings)
     manager = JobManager(settings, runner=_runner)
     app = create_app(settings=settings, manager=manager, mounter=mounter)
     with TestClient(app) as client:
@@ -415,7 +426,10 @@ def test_nas_not_configured_has_no_login_gate(settings):
             "required": False,
             "mounted": False,
             "unc": "",
+            "share_root": "",
             "vers": "",
+            "inbox_relative": "",
+            "inbox_exists": True,
         }
         assert manager.nas_ready is True
         assert client.get("/api/jobs").status_code == 200
@@ -425,15 +439,26 @@ def test_nas_not_configured_has_no_login_gate(settings):
 
 
 class _FakeMounter:
-    def __init__(self, required: bool = True):
+    def __init__(self, required: bool = True, settings=None):
         self.required = required
         self.unc = "//192.168.1.10/share/--NOT YET" if required else ""
+        self.share_root = "//192.168.1.10/share" if required else ""
         self.vers = "3.0" if required else ""
+        self.inbox_relative = "--NOT YET" if required else ""
+        self.inbox_exists = True
+        self._inbox_dir = settings.inbox_dir if settings is not None else None
         self.mounted_state = False
         self.calls: list[tuple] = []
 
     def mounted(self) -> bool:
         return self.mounted_state
+
+    def inbox_path(self):
+        return self._inbox_dir
+
+    @property
+    def selected_subpath(self):
+        return self.inbox_relative
 
     def mount(self, username, password, domain="", vers=None):
         from subtitledock.nas import NasError
@@ -448,7 +473,7 @@ def test_nas_login_gate_and_unlock(settings):
     settings.ensure_dirs()
     settings.nas_unc = "//192.168.1.10/share/--NOT YET"
     (settings.inbox_dir / "sample.mp4").write_bytes(b"x")
-    mounter = _FakeMounter()
+    mounter = _FakeMounter(settings=settings)
     manager = JobManager(settings, runner=_runner)
     app = create_app(settings=settings, manager=manager, mounter=mounter)
     with TestClient(app) as client:
@@ -498,7 +523,7 @@ def test_nas_login_gate_and_unlock(settings):
 def test_nas_not_configured_has_no_login_gate(settings):
     settings.ensure_dirs()
     settings.nas_unc = ""
-    mounter = _FakeMounter(required=False)
+    mounter = _FakeMounter(required=False, settings=settings)
     manager = JobManager(settings, runner=_runner)
     app = create_app(settings=settings, manager=manager, mounter=mounter)
     with TestClient(app) as client:
@@ -506,7 +531,10 @@ def test_nas_not_configured_has_no_login_gate(settings):
             "required": False,
             "mounted": False,
             "unc": "",
+            "share_root": "",
             "vers": "",
+            "inbox_relative": "",
+            "inbox_exists": True,
         }
         assert manager.nas_ready is True
         assert client.get("/api/jobs").status_code == 200
@@ -519,7 +547,7 @@ def test_inbox_mode_local_skips_nas_gate_even_with_nas_unc(settings):
     settings.ensure_dirs()
     settings.nas_unc = "//192.168.1.10/share/--NOT YET"
     settings.inbox_mode = "local"
-    mounter = _FakeMounter(required=False)
+    mounter = _FakeMounter(required=False, settings=settings)
     manager = JobManager(settings, runner=_runner)
     with TestClient(create_app(settings=settings, manager=manager, mounter=mounter)) as client:
         assert manager.nas_ready is True
@@ -533,7 +561,7 @@ def test_cancel_and_delete_work_while_nas_locked(settings):
     settings.ensure_dirs()
     settings.nas_unc = "//192.168.1.10/share/--NOT YET"
     (settings.inbox_dir / "sample.mp4").write_bytes(b"x")
-    mounter = _FakeMounter()
+    mounter = _FakeMounter(settings=settings)
     manager = JobManager(settings, runner=_runner)
     app = create_app(settings=settings, manager=manager, mounter=mounter)
     with TestClient(app) as client:
@@ -667,3 +695,114 @@ def test_uploaded_video_replaced_locally_is_kept_in_outputs(settings):
         assert download.status_code == 200
         assert download.content == b"replaced-upload-video"
         assert not list(settings.uploads_dir.rglob("*.mp4"))
+
+
+def test_clear_canceled_endpoint(settings):
+    from subtitledock.schemas import JobParams, JobStatus
+
+    settings.ensure_dirs()
+    video = settings.inbox_dir / "canceled.mp4"
+    video.write_bytes(b"x")
+    manager = JobManager(settings, runner=_runner)
+    manager.store.initialize()
+    for _ in range(2):
+        record = manager.submit(JobParams(), video, "canceled.mp4")
+        manager.store.update(
+            record.id, status=JobStatus.CANCELED, stage=Stage.CANCELED
+        )
+    with TestClient(create_app(settings=settings, manager=manager)) as client:
+        assert len(client.get("/api/jobs").json()) == 2
+        cleared = client.post("/api/jobs/clear-canceled")
+        assert cleared.status_code == 200
+        assert cleared.json()["deleted"] == 2
+        assert client.get("/api/jobs").json() == []
+        assert client.post("/api/jobs/clear-canceled").json()["deleted"] == 0
+
+
+def test_patch_job_options_and_preview_only_edit(settings):
+    settings.ensure_dirs()
+    video = settings.inbox_dir / "editable.mp4"
+    video.write_bytes(b"x")
+    with _client(settings) as client:
+        submitted = client.post(
+            "/api/jobs",
+            json={
+                "filename": "editable.mp4",
+                "options": {"target_lang": "zh", "source_lang": "en", "preview_translation": True},
+            },
+        )
+        assert submitted.status_code == 200, submitted.text
+        job_id = submitted.json()["id"]
+        assert _wait_job(client, job_id)["status"] == "done"
+
+        # Changing only preview translation on a finished job keeps it done.
+        preview = client.patch(
+            f"/api/jobs/{job_id}",
+            json={"options": {"target_lang": "zh", "source_lang": "en", "preview_translation": False}},
+        )
+        assert preview.status_code == 200, preview.text
+        assert preview.json()["status"] == "done"
+        assert preview.json()["params"]["preview_translation"] is False
+
+        # A real option change re-queues the finished job and runs it again.
+        changed = client.patch(
+            f"/api/jobs/{job_id}",
+            json={"options": {"target_lang": "ja", "source_lang": "en", "output_mode": "sidecar"}},
+        )
+        assert changed.status_code == 200, changed.text
+        assert changed.json()["params"]["target_lang"] == "ja"
+        finished = _wait_job(client, job_id)
+        assert finished["status"] == "done"
+        assert finished["params"]["target_lang"] == "ja"
+
+        missing = client.patch(
+            "/api/jobs/nope", json={"options": {"target_lang": "ja"}}
+        )
+        assert missing.status_code == 404
+
+
+def test_nas_folder_browser_and_inbox_selection(settings, tmp_path, monkeypatch):
+    from subtitledock import nas as nas_mod
+    from subtitledock.nas import NasMounter
+
+    settings.ensure_dirs()
+    settings.nas_unc = "//192.168.1.10/share/--NOT YET"
+    (settings.inbox_dir / "videos" / "batch").mkdir(parents=True)
+    (settings.inbox_dir / "videos" / "batch" / "clip.mp4").write_bytes(b"x")
+    (settings.inbox_dir / "videos" / "empty").mkdir()
+    state_path = tmp_path / "nas_state.json"
+    mounter = NasMounter(settings, cred_dir=tmp_path / "shm", state_path=state_path)
+    monkeypatch.setattr(nas_mod, "is_cifs_mounted", lambda path: True)
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager, mounter=mounter)
+    with TestClient(app) as client:
+        root = client.get("/api/nas/dirs")
+        assert root.status_code == 200, root.text
+        root_data = root.json()
+        assert root_data["path"] == ""
+        assert root_data["parent"] is None
+        assert [item["name"] for item in root_data["dirs"]] == ["videos"]
+
+        videos = client.get("/api/nas/dirs?path=videos")
+        assert videos.status_code == 200
+        assert [item["path"] for item in videos.json()["dirs"]] == [
+            "videos/batch",
+            "videos/empty",
+        ]
+        assert videos.json()["parent"] == ""
+
+        traversal = client.get("/api/nas/dirs?path=../secret")
+        assert traversal.status_code == 400
+
+        chosen = client.post("/api/nas/inbox", json={"path": "videos/batch"})
+        assert chosen.status_code == 200, chosen.text
+        assert chosen.json()["inbox_relative"] == "videos/batch"
+        status = client.get("/api/nas/status").json()
+        assert status["inbox_relative"] == "videos/batch"
+        assert status["inbox_exists"] is True
+        inbox = client.get("/api/inbox").json()
+        assert [item["name"] for item in inbox] == ["clip.mp4"]
+
+        missing = client.post("/api/nas/inbox", json={"path": "videos/nope"})
+        assert missing.status_code == 400
+        assert mounter.selected_subpath == "videos/batch"

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import threading
+import wave
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -17,6 +19,7 @@ from .errors import JobCancelled, PipelineError, ReplaceFallback
 from .files import safe_output_stem
 from .languages import base_language
 from .media import (
+    EmbedSubtitleTrack,
     expected_embedded_subtitle_count,
     extract_audio,
     mux_embedded_local,
@@ -26,6 +29,7 @@ from .media import (
     replace_subtitle_codec,
     verify_embedded_media,
 )
+from .languages import SUBTITLE_TRACK_TITLES
 from .schemas import JobParams, Stage
 from .subtitles import (
     SubtitleConfig,
@@ -111,9 +115,9 @@ def _sum_usage(*parts: dict[str, int]) -> dict[str, int]:
 
 
 def _transcript_payload(
-    input_name: str, model_name: str, transcript: Transcript
+    input_name: str, model_name: str, transcript: Transcript, *, asr_signature: str = ""
 ) -> dict:
-    return {
+    payload = {
         "input": input_name,
         "model": model_name,
         "detected_language": transcript.language,
@@ -121,19 +125,27 @@ def _transcript_payload(
         "duration": transcript.duration,
         "segments": [asdict(segment) for segment in transcript.segments],
     }
+    if asr_signature:
+        payload["asr_signature"] = asr_signature
+    return payload
 
 
-def _load_cached_transcript(path: Path, model_name: str) -> Transcript | None:
+def _load_cached_transcript(
+    path: Path, model_name: str, asr_signature: str
+) -> Transcript | None:
     """Load the work-dir transcript written before translation started.
 
-    A service restart between ASR and SRT generation reuses it instead of
-    transcribing the whole video again.
+    A service restart or option edit between ASR and SRT generation reuses it
+    instead of transcribing the whole video again; any change to ASR options
+    changes the signature and forces a fresh transcription.
     """
     if not path.is_file():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if data.get("model") != model_name:
+            return None
+        if data.get("asr_signature") != asr_signature:
             return None
         segments = [
             Segment(
@@ -176,6 +188,107 @@ def _is_local_llm(base_url: str) -> bool:
     return "." not in host
 
 
+def _asr_signature(model_name: str, params: JobParams, settings: Settings) -> str:
+    """Digest of every option that can change the recognized transcript."""
+    asr = params.asr
+    payload = {
+        "model": model_name,
+        "source": params.source_lang,
+        "beam_size": settings.asr_beam_size,
+        "vad_filter": settings.asr_vad_filter if params.vad_filter is None else bool(params.vad_filter),
+        "language_detection_vad": settings.asr_language_detection_vad,
+        "no_speech_threshold": asr.no_speech_threshold
+        if asr.no_speech_threshold is not None
+        else settings.asr_no_speech_threshold,
+        "log_prob_threshold": asr.log_prob_threshold
+        if asr.log_prob_threshold is not None
+        else settings.asr_log_prob_threshold,
+        "hallucination_silence_threshold": asr.hallucination_silence_threshold
+        if asr.hallucination_silence_threshold is not None
+        else settings.asr_hallucination_silence_threshold,
+        "repetition_penalty": asr.repetition_penalty
+        if asr.repetition_penalty is not None
+        else settings.asr_repetition_penalty,
+        "no_repeat_ngram_size": asr.no_repeat_ngram_size
+        if asr.no_repeat_ngram_size is not None
+        else settings.asr_no_repeat_ngram_size,
+        "vad_threshold": asr.vad_threshold
+        if asr.vad_threshold is not None
+        else settings.asr_vad_threshold,
+        "vad_min_silence_ms": asr.vad_min_silence_ms
+        if asr.vad_min_silence_ms is not None
+        else settings.asr_vad_min_silence_ms,
+        "vad_speech_pad_ms": asr.vad_speech_pad_ms
+        if asr.vad_speech_pad_ms is not None
+        else settings.asr_vad_speech_pad_ms,
+        "language_detection_segments": asr.language_detection_segments
+        if asr.language_detection_segments is not None
+        else settings.asr_language_detection_segments,
+        "initial_prompt": (asr.initial_prompt or settings.asr_initial_prompt or "").strip(),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _audio_usable(path: Path, expected_duration: float) -> bool:
+    """Whether an extracted 16 kHz mono PCM WAV from a previous attempt is valid."""
+    if not path.is_file():
+        return False
+    try:
+        if path.stat().st_size < 1000:
+            return False
+        with wave.open(str(path), "rb") as handle:
+            if handle.getnchannels() != 1 or handle.getsampwidth() != 2 or handle.getframerate() != 16000:
+                return False
+            actual = handle.getnframes() / 16000.0
+    except (OSError, EOFError, wave.Error):
+        return False
+    if expected_duration > 0 and abs(actual - expected_duration) > max(2.0, expected_duration * 0.02):
+        return False
+    return actual > 0
+
+
+def _build_embed_tracks(
+    srt_paths: dict[str, Path],
+    source_lang: str,
+    target_lang: str,
+    translated: bool,
+) -> list[EmbedSubtitleTrack]:
+    source_label = SUBTITLE_TRACK_TITLES.get(base_language(source_lang), source_lang)
+    target_label = SUBTITLE_TRACK_TITLES.get(target_lang, target_lang)
+    if not translated:
+        return [
+            EmbedSubtitleTrack(
+                srt_path=srt_paths["source"],
+                language=target_lang,
+                role="source",
+                title=f"原文 · {target_label}",
+                default=True,
+            )
+        ]
+    return [
+        EmbedSubtitleTrack(
+            srt_path=srt_paths["source"],
+            language=source_lang,
+            role="source",
+            title=f"原文 · {source_label}",
+        ),
+        EmbedSubtitleTrack(
+            srt_path=srt_paths["translation"],
+            language=target_lang,
+            role="translation",
+            title=f"译文 · {target_label}",
+            default=True,
+        ),
+        EmbedSubtitleTrack(
+            srt_path=srt_paths["bilingual"],
+            language=target_lang,
+            role="bilingual",
+            title=f"双语 · {target_label} / {source_label}",
+        ),
+    ]
+
+
 def run_pipeline(
     input_path: Path,
     params: JobParams,
@@ -212,21 +325,24 @@ def run_pipeline(
     def on_extract_progress(fraction: float) -> None:
         emit(Stage.EXTRACTING, 2.0 + 10.0 * max(0.0, min(1.0, fraction)))
 
-    with _exclusive_stage(
-        Stage.EXTRACTING,
-        cancel_check,
-        lambda: emit(Stage.EXTRACTING, 2.0, waiting_for=Stage.EXTRACTING.value),
-    ):
-        emit(Stage.EXTRACTING, 2.0, waiting_for="")
-        extract_audio(
-            input_path,
-            audio_path,
-            media.audio_stream_index,
-            duration=media.duration,
-            progress_cb=on_extract_progress,
-            cancel_check=cancel_check,
-        )
-    emit(Stage.EXTRACTING, 12.0)
+    if _audio_usable(audio_path, media.duration):
+        emit(Stage.EXTRACTING, 12.0)
+    else:
+        with _exclusive_stage(
+            Stage.EXTRACTING,
+            cancel_check,
+            lambda: emit(Stage.EXTRACTING, 2.0, waiting_for=Stage.EXTRACTING.value),
+        ):
+            emit(Stage.EXTRACTING, 2.0, waiting_for="")
+            extract_audio(
+                input_path,
+                audio_path,
+                media.audio_stream_index,
+                duration=media.duration,
+                progress_cb=on_extract_progress,
+                cancel_check=cancel_check,
+            )
+        emit(Stage.EXTRACTING, 12.0)
 
     cancel_check()
     model_name = (params.model or settings.asr_model).strip()
@@ -328,8 +444,28 @@ def run_pipeline(
         # with different VAD/advanced options.
         asr_settings = settings.model_copy(update=asr_updates)
 
+    asr_signature = _asr_signature(model_name, params, settings)
     cache_path = work_dir / "transcript.json"
-    transcript = _load_cached_transcript(cache_path, model_name)
+    signature_path = work_dir / "transcript.signature"
+    cached_signature = ""
+    if signature_path.is_file():
+        try:
+            cached_signature = signature_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            cached_signature = ""
+    transcript = _load_cached_transcript(cache_path, model_name, asr_signature)
+    if transcript is None and cached_signature and cached_signature != asr_signature:
+        # ASR options changed: old partial recognition and translation
+        # checkpoints belong to a different transcript.
+        for stale in (
+            cache_path,
+            work_dir / "asr_checkpoint.jsonl",
+            work_dir / "translate_checkpoint.json",
+        ):
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
     if transcript is not None:
         logger.info(
             "reusing %d cached transcript segment(s) for %s",
@@ -359,12 +495,18 @@ def run_pipeline(
             )
         cache_path.write_text(
             json.dumps(
-                _transcript_payload(input_path.name, model_name, transcript),
+                _transcript_payload(
+                    input_path.name, model_name, transcript, asr_signature=asr_signature
+                ),
                 ensure_ascii=False,
             ),
             encoding="utf-8",
             newline="\n",
         )
+        try:
+            signature_path.write_text(asr_signature, encoding="utf-8")
+        except OSError:
+            pass
     if not transcript.segments:
         raise PipelineError("没有识别到语音内容（可能是纯音乐、静音或音频过短）。")
 
@@ -373,7 +515,9 @@ def run_pipeline(
     stem = safe_output_stem(input_path.name)
 
     transcript_path = output_dir / f"{stem}.transcript.json"
-    transcript_payload = _transcript_payload(input_path.name, model_name, transcript)
+    transcript_payload = _transcript_payload(
+        input_path.name, model_name, transcript, asr_signature=asr_signature
+    )
     transcript_path.write_text(
         json.dumps(transcript_payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -390,6 +534,7 @@ def run_pipeline(
 
     translated = False
     llm_usage: dict[str, int] = dict(preview_usage)
+    original_cue_texts = [cue.text for cue in cues]
     if base_language(source_lang) != base_language(target_lang):
         if not (settings.llm_base_url or "").strip() or not (settings.llm_model or "").strip():
             raise PipelineError("未配置 LLM_BASE_URL 或 LLM_MODEL，无法翻译字幕。")
@@ -449,6 +594,9 @@ def run_pipeline(
                 checkpoint_path=work_dir / "translate_checkpoint.json",
             )
             translated = True
+            for cue, original_text in zip(cues, original_cue_texts):
+                if not cue.source_text:
+                    cue.source_text = original_text
             llm_usage = _sum_usage(_usage_details(translator), preview_usage)
             warnings.extend(getattr(translator, "warnings", []) or [])
             emit(
@@ -461,26 +609,47 @@ def run_pipeline(
     cancel_check()
     emit(Stage.RENDERING, 88.0)
     target_cfg = SubtitleConfig.from_settings(settings)
-    bilingual = bool(params.bilingual) and translated
-    if params.bilingual and not translated:
-        warnings.append("源语言与目标语言相同，已忽略双语字幕选项。")
     wrap_cues(
         cues,
         target_cfg,
         target_lang,
         source_language=source_lang,
-        bilingual=bilingual,
     )
     warnings.extend(analyze_cues(cues, target_cfg, target_lang))
-    srt_text = format_srt(cues, bilingual=bilingual)
-    if not srt_text.strip():
+
+    source_code = base_language(source_lang) or source_lang
+    if translated:
+        if source_code == target_lang:
+            source_name = f"{stem}.{source_code}.source.srt"
+        else:
+            source_name = f"{stem}.{source_code}.srt"
+        track_specs: list[tuple[str, str, str]] = [
+            ("source", source_name, format_srt(cues, track="source")),
+            ("translation", f"{stem}.{target_lang}.srt", format_srt(cues, track="translation")),
+            ("bilingual", f"{stem}.{target_lang}.bilingual.srt", format_srt(cues, track="bilingual")),
+        ]
+    else:
+        track_specs = [
+            ("source", f"{stem}.{target_lang}.srt", format_srt(cues, track="translation")),
+        ]
+    if any(not text.strip() for _, _, text in track_specs):
         raise PipelineError("生成字幕文件失败：字幕内容为空。")
 
-    srt_path = output_dir / f"{stem}.{target_lang}.srt"
-    srt_path.write_text(srt_text, encoding="utf-8", newline="\n")
-    artifacts: list[Artifact] = [
-        Artifact(name=srt_path.name, kind="subtitle", size=srt_path.stat().st_size)
-    ]
+    srt_paths: dict[str, Path] = {}
+    artifacts: list[Artifact] = []
+    for role, filename, text in track_specs:
+        path = output_dir / filename
+        path.write_text(text, encoding="utf-8", newline="\n")
+        srt_paths[role] = path
+        artifacts.append(
+            Artifact(
+                name=path.name,
+                kind="subtitle",
+                size=path.stat().st_size,
+                track=role,
+            )
+        )
+    embed_tracks = _build_embed_tracks(srt_paths, source_lang, target_lang, translated)
     emit(Stage.RENDERING, 92.0)
 
     output_mode = params.output_mode
@@ -499,18 +668,25 @@ def run_pipeline(
     result_size: int | None = None
     result_mtime_ns: int | None = None
 
-    def write_sidecar_srt() -> Path:
-        sidecar_path = input_path.parent / srt_path.name
+    def write_sidecar_srts() -> list[Path]:
+        written: list[Path] = []
         try:
-            if sidecar_path.resolve() != srt_path.resolve():
-                sidecar_path.write_text(srt_text, encoding="utf-8", newline="\n")
+            for role, _, text in track_specs:
+                srt_path = srt_paths[role]
+                sidecar_path = input_path.parent / srt_path.name
+                if sidecar_path.resolve() != srt_path.resolve():
+                    sidecar_path.write_text(text, encoding="utf-8", newline="\n")
+                written.append(sidecar_path)
         except OSError as exc:
             raise PipelineError(f"无法把字幕写入原视频同目录：{exc}") from exc
-        return sidecar_path
+        return written
 
     if sidecar:
-        sidecar_path = write_sidecar_srt()
-        warnings.append(f"SRT 已同时写入原视频同目录：{sidecar_path}")
+        written = write_sidecar_srts()
+        warnings.append(
+            "SRT 已同时写入原视频同目录："
+            + "、".join(str(path) for path in written)
+        )
         emit(Stage.MUXING, 100.0)
 
     if replace_mode:
@@ -534,22 +710,23 @@ def run_pipeline(
                         local_embed.unlink()
                     mux_embedded_local(
                         input_path,
-                        srt_path,
+                        embed_tracks,
                         local_embed,
                         media,
-                        target_lang,
                         codec,
                         cancel_check,
                     )
                     emit(Stage.MUXING, 95.0)
-                    expected_subs = expected_embedded_subtitle_count(media, target_lang)
-                    verify_embedded_media(local_embed, media, target_lang, expected_subs)
+                    expected_subs = expected_embedded_subtitle_count(
+                        media, target_lang, source_lang, len(embed_tracks)
+                    )
+                    verify_embedded_media(local_embed, media, expected_subs)
                     emit(Stage.MUXING, 96.0)
                     result_size, result_mtime_ns = publish_replaced_video(
                         local_embed,
                         input_path,
                         media,
-                        target_lang,
+                        expected_subs,
                         work_dir.name or "job",
                         cancel_check,
                         lambda fraction: emit(
@@ -574,10 +751,11 @@ def run_pipeline(
                         pass
         if fallback_reason is not None:
             cancel_check()
-            sidecar_path = write_sidecar_srt()
+            written = write_sidecar_srts()
             actual_mode = "fallback_sidecar"
             warnings.append(
-                f"未内嵌字幕：{fallback_reason}。已回退为外挂 SRT：{sidecar_path}"
+                f"未内嵌字幕：{fallback_reason}。已回退为外挂 SRT："
+                + "、".join(str(path) for path in written)
             )
         emit(Stage.MUXING, 100.0)
 
@@ -592,10 +770,9 @@ def run_pipeline(
             mp4_path = output_dir / f"{stem}.{target_lang}.mp4"
             mode = mux_subtitles_into_mp4(
                 input_path,
-                srt_path,
+                embed_tracks,
                 mp4_path,
                 media,
-                target_lang,
             )
             if mode == "audio_reencoded":
                 warnings.append("原始音频编码无法直接放入 MP4，已自动将音频重新编码为 AAC。")

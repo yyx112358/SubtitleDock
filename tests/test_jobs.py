@@ -622,3 +622,154 @@ def test_submit_or_skip_skips_only_when_sidecar_still_exists(settings):
     assert video.stat().st_size != stat.st_size
     new_job2, reason = manager.submit_or_skip(params, video, "clip.mp4", skip_processed=True)
     assert new_job2 is not None and reason is None
+
+
+def test_update_params_running_restarts_and_reuses_unaffected_caches(settings):
+    settings.ensure_dirs()
+    video = settings.inbox_dir / "edit-running.mp4"
+    video.write_bytes(b"video")
+    started = threading.Event()
+    calls: list[str] = []
+    second_snapshot: dict[str, bool] = {}
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, cancel_check):
+        calls.append(params.target_lang)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        if len(calls) == 1:
+            (work_dir / "audio16k.wav").write_bytes(b"wav" * 1000)
+            (work_dir / "transcript.json").write_text("{}", encoding="utf-8")
+            (work_dir / "transcript.signature").write_text("sig", encoding="utf-8")
+            (work_dir / "asr_checkpoint.jsonl").write_text("{}\n", encoding="utf-8")
+            (work_dir / "translate_checkpoint.json").write_text("{}", encoding="utf-8")
+            (output_dir / "old.txt").write_text("old", encoding="utf-8")
+            started.set()
+            while True:
+                cancel_check()
+                time.sleep(0.02)
+        second_snapshot.update(
+            {
+                "audio": (work_dir / "audio16k.wav").is_file(),
+                "transcript": (work_dir / "transcript.json").is_file(),
+                "signature": (work_dir / "transcript.signature").is_file(),
+                "asr_checkpoint": (work_dir / "asr_checkpoint.jsonl").is_file(),
+                "translate_checkpoint": (work_dir / "translate_checkpoint.json").is_file(),
+                "old_output": (output_dir / "old.txt").is_file(),
+            }
+        )
+        report(Stage.RENDERING, 90.0)
+        cancel_check()
+        return PipelineResult(
+            artifacts=[], warnings=[], detected_language="en", translated=True
+        )
+
+    manager = JobManager(settings, runner=runner)
+    manager.start()
+    try:
+        record = manager.submit(
+            JobParams(target_lang="zh", source_lang="en", output_mode="sidecar"),
+            video,
+            "edit-running.mp4",
+        )
+        assert started.wait(3.0)
+        updated, action = manager.update_params(
+            record.id,
+            JobParams(target_lang="ja", source_lang="en", output_mode="sidecar"),
+        )
+        assert action == "restart"
+        assert updated is not None and updated.status == JobStatus.RUNNING
+        done = _wait_for(
+            lambda: (
+                current
+                if (current := manager.store.get(record.id)) is not None
+                and current.status == JobStatus.DONE
+                else None
+            )
+        )
+        assert done.params.target_lang == "ja"
+        assert calls == ["zh", "ja"]
+        # Changing target language only invalidates translation checkpoint and
+        # old output; extraction, transcript and ASR checkpoint are preserved.
+        assert second_snapshot == {
+            "audio": True,
+            "transcript": True,
+            "signature": True,
+            "asr_checkpoint": True,
+            "translate_checkpoint": False,
+            "old_output": False,
+        }
+    finally:
+        manager.shutdown()
+
+
+def test_update_params_terminal_requeues_but_preview_only_does_not_rerun(settings):
+    settings.ensure_dirs()
+    video = settings.inbox_dir / "edit-done.mp4"
+    video.write_bytes(b"video")
+    calls: list[tuple[str, bool | None]] = []
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, cancel_check):
+        calls.append((params.target_lang, params.preview_translation))
+        return PipelineResult(
+            artifacts=[], warnings=[], detected_language="en", translated=True
+        )
+
+    manager = JobManager(settings, runner=runner)
+    manager.start()
+    try:
+        record = manager.submit(
+            JobParams(target_lang="zh", source_lang="en", preview_translation=True),
+            video,
+            "edit-done.mp4",
+        )
+        _wait_for(
+            lambda: manager.store.get(record.id).status == JobStatus.DONE
+        )
+        assert calls == [("zh", True)]
+
+        unchanged, action = manager.update_params(
+            record.id,
+            JobParams(target_lang="zh", source_lang="en", preview_translation=False),
+        )
+        assert action == "updated"
+        assert unchanged is not None and unchanged.status == JobStatus.DONE
+        assert calls == [("zh", True)]
+
+        requeued, action = manager.update_params(
+            record.id,
+            JobParams(target_lang="ja", source_lang="en", preview_translation=False),
+        )
+        assert action == "queued"
+        assert requeued is not None and requeued.status in {
+            JobStatus.QUEUED,
+            JobStatus.RUNNING,
+        }
+        _wait_for(
+            lambda: manager.store.get(record.id).status == JobStatus.DONE
+            and len(calls) == 2
+        )
+        assert calls[-1] == ("ja", False)
+    finally:
+        manager.shutdown()
+
+
+def test_param_change_scopes_are_specific():
+    from subtitledock.jobs import param_change_scopes
+
+    base = JobParams(target_lang="zh", source_lang="en", output_mode="replace")
+    assert param_change_scopes(base, base) == set()
+    assert param_change_scopes(base, base.model_copy(update={"target_lang": "ja"})) == {
+        "translation"
+    }
+    assert param_change_scopes(base, base.model_copy(update={"glossary": "A=B"})) == {
+        "translation"
+    }
+    assert "asr" in param_change_scopes(
+        base, base.model_copy(update={"vad_filter": True})
+    )
+    assert param_change_scopes(
+        base, base.model_copy(update={"output_mode": "sidecar"})
+    ) == {"output"}
+    assert param_change_scopes(
+        base, base.model_copy(update={"preview_translation": False})
+    ) == {"preview"}

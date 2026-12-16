@@ -1,9 +1,9 @@
 # SubtitleDock · 字幕坞
 
-**自托管的批量视频字幕处理服务**：本地 Whisper 语音识别 + OpenAI 兼容 LLM 翻译 + 双语字幕 + 安全内嵌替换原视频。  
+**自托管的批量视频字幕处理服务**：本地 Whisper 语音识别 + OpenAI 兼容 LLM 翻译 + 原文/译文/双语三字幕轨 + 安全内嵌替换原视频。  
 面向 NAS / 长期批量任务 / 无人值守场景设计，单容器、无 Redis、无前端构建链。
 
-**English**: SubtitleDock is a self-hosted subtitle pipeline for NAS and batch workloads. It combines faster-whisper ASR, OpenAI-compatible LLM translation, bilingual SRT output, resumable jobs, duplicate-aware batch submission, and a crash-safe "embed and atomically replace original video" mode that falls back to sidecar SRT.
+**English**: SubtitleDock is a self-hosted subtitle pipeline for NAS and batch workloads. It combines faster-whisper ASR, OpenAI-compatible LLM translation, source/translation/bilingual subtitle tracks, resumable jobs, duplicate-aware batch submission, per-job option editing, and a crash-safe "embed and atomically replace original video" mode that falls back to sidecar SRT.
 
 > 当前版本：`0.1.0` · 许可证：[MIT](LICENSE)
 
@@ -14,14 +14,15 @@
 - **10 种语言**：简体中文、English、日本語、한국어、Español、Français、Deutsch、Русский、Português、Italiano；源语言支持自动检测或显式指定。
 - **本地语音识别**：faster-whisper（CTranslate2），支持 GPU（CUDA 12 / cuDNN 9）和 CPU；可按任务覆盖 VAD、beam、阈值、词级时间戳等高级识别参数。
 - **LLM 翻译**：任意 OpenAI 兼容接口（DeepSeek、OpenAI、Ollama 等）；带术语表与前文上下文；严格校验 JSON、失败重试、断点续跑；默认关闭思考模式以节省 Token 和时间。
-- **双语字幕**：原文在上、译文在下，各最多 2 行（共最多 4 行），可逐任务开关。
+- **多条字幕轨**：已翻译的视频同时生成原文、译文、双语三条轨道（双语为原文在上、译文在下，每边最多 2 行）；`sidecar` 写三份 SRT，`mp4`/`replace` 内嵌三条软字幕轨（默认译文轨），源语言与目标语言相同时只生成原文一条。
+- **单任务调整选项**：可在网页上单独修改任意任务的参数；排队中直接生效，运行中保存后会中断并从受影响的阶段重启，已提取音频和未受影响的识别/翻译检查点会复用；已完成/失败/已取消任务保存后会重新入队。
 - **实时预览**：识别过程中按批翻译草稿并滚动展示原文/译文与时间戳；可逐任务关闭，识别结束后仍会全文正式翻译。
 - **三种输出方式**：
   1. `sidecar`：只把 SRT 写到原视频同目录（不复制视频）；
   2. `mp4`：在任务输出目录生成带软字幕的新 MP4；
   3. `replace`：**内嵌字幕并原子替换原视频**；失败或容器不支持时自动回退为外挂 SRT，原视频不受影响。
 - **可靠的替换原文件**：本地封装 → ffprobe 校验 → 顺序复制到同目录隐藏暂存 → 大小 + SHA-256 + 流信息校验 → 原子重命名；替换前检查剩余空间，失败/取消会清理暂存。
-- **NAS 登录页挂载**：通过 SMB/CIFS 直接在容器内挂载 NAS；密码只在内存中用于当次挂载，不写入数据库、`.env`、Docker 配置、日志或宿主机文件。
+- **NAS 登录页挂载 + 文件夹选择**：通过 SMB/CIFS 在容器内挂载共享根目录；登录后在收件箱卡片可逐级浏览并选择要处理的 NAS 文件夹（选择结果保存在本地 `data/nas_state.json`，只含路径），密码只在内存中用于当次挂载，不写入数据库、`.env`、Docker 配置、日志或宿主机文件。
 - **批量与去重**：递归扫描文件夹提交视频；默认跳过已成功处理且文件/参数未变化的视频，可强制重跑。
 - **持久化队列与续跑**：SQLite 保存任务、进度、Token 与输出；容器重启后自动重新入队并从 ASR/翻译检查点继续。
 - **并发可控**：多个任务可同时存在，但提取音频、语音识别、翻译、字幕封装四个重阶段各自同一时间只执行一个任务；GPU 推理全局串行。
@@ -145,11 +146,11 @@ NAS_VERS=3.0
 
 1. 输入 NAS 用户名、密码（可选域和 SMB 版本）；
 2. 后端把凭据写入 `/dev/shm` 的 `0600` 临时文件（内存盘，不落盘）；
-3. 执行 `mount -t cifs` 挂载到 `/inbox`；
+3. 执行 `mount -t cifs` 把共享根（`//主机/共享名`）挂载到 `/inbox`；
 4. 立即删除临时文件；密码只在该请求内存中存在，不进入数据库、日志、环境变量或宿主机文件；
-5. 挂载成功后唤醒任务 worker 并进入主界面；容器重启后需要重新登录一次，刷新页面不需要。
+5. 挂载成功后唤醒任务 worker 并进入主界面；收件箱卡片顶部显示当前文件夹，点击“选择文件夹”可逐级浏览共享内目录并切换收件箱（默认使用 `NAS_UNC` 中共享名后的子路径，选择结果保存在 `data/nas_state.json`）；容器重启后需要重新登录一次，刷新页面不需要。
 
-挂载失败会停留在登录页并显示原因（密码错误、SMB 版本不支持等）。建议在 NAS 上创建仅对该目录有读写权限的专用账号。
+挂载失败会停留在登录页并显示原因（密码错误、SMB 版本不支持等）。建议在 NAS 上创建仅对该共享有读写权限的专用账号。若 `NAS_UNC` 中的共享名不正确或账号无权访问该共享根，挂载会失败；请确保该账号对 `//主机/共享名` 至少有读取权限。
 
 > 提醒：修改 `.env` 中的 `NAS_UNC` 或 `INBOX_MODE` 后，需要重新运行 `scripts\start.cmd` 或 `docker compose up -d --force-recreate` 才会生效。
 
@@ -171,15 +172,27 @@ docker compose run --rm --no-deps app python -m subtitledock.cli download-models
 
 ## 输出方式与可靠性
 
+### 字幕轨命名（三条）
+
+源语言与目标语言不同（发生翻译）时，任务会生成三份 SRT：
+
+| 轨道 | 产出文件名（`<stem>` 为原视频名） | 内容 |
+|---|---|---|
+| 原文 | `<stem>.<源语言>.srt` | 仅识别原文 |
+| 译文 | `<stem>.<目标语言>.srt` | 仅译文（默认字幕轨） |
+| 双语 | `<stem>.<目标语言>.bilingual.srt` | 原文在上、译文在下 |
+
+源语言与目标语言相同时只生成一份 `<stem>.<语言>.srt`。
+
 ### `sidecar`：仅字幕 SRT（同目录）
 
-- 在 `data/output/<任务ID>/` 生成 SRT 与 transcript JSON；
-- 同时在原视频同目录写入 `<原文件名>.<语言>.srt`；
+- 在 `data/output/<任务ID>/` 生成三条 SRT 与 transcript JSON；
+- 同时把三条 SRT 写入原视频同目录（文件名同上表）；
 - 不复制原视频、不生成新视频，最省空间。
 
 ### `mp4`：生成新 MP4 + SRT
 
-- 在任务输出目录生成带 `mov_text` 软字幕轨的新 MP4；
+- 在任务输出目录生成带三条 `mov_text` 软字幕轨的新 MP4（原文/译文/双语，默认译文轨）；
 - 默认流复制；原编码不兼容 MP4 时自动回退重编码音频/视频（会有警告）。
 
 ### `replace`：内嵌字幕并替换原视频（推荐整理 NAS 时使用）
@@ -196,7 +209,7 @@ docker compose run --rm --no-deps app python -m subtitledock.cli download-models
 可靠性流程：
 
 1. **FFmpeg 只在本地临时目录运行**：从 `/inbox` 读取原视频，输出写入本地 `data/work/<任务ID>/`，不在 NAS 上跑封装，避免随机 IO 和额外磨损；
-2. **只做流复制**，不重编码，保留原画质、音轨、已有字幕轨、附件和章节；仅新增一条字幕轨；
+2. **只做流复制**，不重编码，保留原画质、音轨、已有字幕轨、附件和章节；仅新增原文/译文/双语三条字幕轨（未翻译时一条原文轨）；
 3. **本地 ffprobe 校验**：视频流/音轨数量未减少、时长基本一致、新增字幕轨存在、文件非空；
 4. **检查 NAS 剩余空间**：需要约等于新文件大小的空间；不足则回退外挂 SRT；
 5. **顺序复制到原视频同目录的隐藏暂存文件**（`.<原名>.subtitledock-tmp-...`），同时计算 SHA-256；
@@ -206,9 +219,9 @@ docker compose run --rm --no-deps app python -m subtitledock.cli download-models
 
 补充：
 
-- 强制重新处理同一视频时，会识别并移除之前由本工具添加的同语言 `SubtitleDock` 字幕轨，避免叠加重复字幕轨；
+- 强制重新处理同一视频时，会识别并移除之前由本工具添加的同一目标语言字幕轨（译文/双语轨及对应原文轨），避免叠加重复字幕轨；
 - 浏览器上传的视频走 `replace` 模式时，替换后的文件会移动到任务输出目录供下载，不会被上传副本清理逻辑误删；
-- 字幕轨标题形如 `日本語 · SubtitleDock`；MP4 的 `handler_name` 为 `SubtitleDock <语言>`。
+- 字幕轨标题形如 `原文 · 日本語 · SubtitleDock`、`译文 · 简体中文 · SubtitleDock`、`双语 · 简体中文 / 日本語 · SubtitleDock`；同时写入 `handler_name` 以便在 MP4 中识别和清理旧轨。
 
 ---
 
@@ -223,10 +236,14 @@ docker compose run --rm --no-deps app python -m subtitledock.cli download-models
 
 - 视频路径；
 - 原文件大小与修改时间（`replace` 模式使用替换后的文件指纹）；
-- 目标语言、源语言、模型、输出模式、双语、术语表、VAD/ASR 参数；
-- 结果仍有效：`sidecar`/回退模式要求 SRT 仍存在；`mp4` 要求产物仍在；`replace` 要求当前文件指纹等于替换后的记录；
-- 同路径、同参数正在排队/运行的任务也会跳过，避免重复提交；
+- 目标语言、源语言、模型、输出模式、术语表、VAD/ASR 参数；
+- 结果仍有效：`sidecar`/回退模式要求所有 SRT 仍存在；`mp4` 要求产物仍在；`replace` 要求当前文件指纹等于替换后的记录；
 - 失败、取消、产物丢失或原视频被改动都不会跳过。
+
+网页“任务”区域还支持：
+
+- 每个任务卡片的 **调整选项**：可修改目标/源语言、模型、输出模式、VAD、实时预览、术语表和高级识别参数。运行中保存会中断并重启受影响阶段（已完成音频提取会复用，未变化的识别/翻译检查点也会复用）；排队中直接生效；已完成/失败/已取消任务保存后重新入队（已完成任务仅修改实时预览不会重跑）。
+- **清空已取消** / **清空失败**：一键删除对应终态任务记录和临时输出；单个任务卡片上也有“删除”。
 
 命令行批处理（Windows）：
 
@@ -241,7 +258,7 @@ scripts\batch-and-shutdown.cmd --target zh --source ja --output-mode replace --f
 - `--output-mode sidecar|mp4|replace`（默认 `sidecar`）
 - `--force`：忽略已处理记录，强制重跑
 - `--dry-run --yes`：先跑通流程但不真正关机
-- `--limit N`、`--no-recursive`、`--bilingual`、`--glossary-file`
+- `--limit N`、`--no-recursive`、`--glossary-file`
 - 存在失败/取消任务时默认不关机；`--shutdown-on-failure` 可强制关机
 
 Linux 可直接调用 API 或使用 `docker compose exec` 运行 CLI。
@@ -256,7 +273,7 @@ Linux 可直接调用 API 或使用 `docker compose exec` 运行 CLI。
 |---|---|---|
 | `INBOX_MODE` | `auto` | `auto` / `local` / `nas` |
 | `INBOX_HOST_PATH` | `./inbox` | 本机视频目录，映射到容器 `/inbox` |
-| `NAS_UNC` | 空 | SMB 路径，如 `//192.168.1.10/share/videos`；设置后显示 NAS 登录页 |
+| `NAS_UNC` | 空 | SMB 路径，如 `//192.168.1.10/share/videos`；共享根 `//192.168.1.10/share` 挂载到 `/inbox`，默认收件箱子路径为 `videos`，可在网页“选择文件夹”切换 |
 | `NAS_VERS` | `3.0` | SMB 协议版本，可尝试 `2.1` / `3.1.1` |
 | `LLM_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容接口地址 |
 | `LLM_API_KEY` | 空 | API Key；本地 LLM 可留空 |
@@ -317,7 +334,7 @@ pytest
 node --check subtitledock/static/app.js
 ```
 
-测试覆盖识别回调、翻译批次/失败降级、字幕切分与双语输出、任务存储/续跑、批量去重、替换原视频成功与回退、暂存校验失败/取消保护、NAS 登录门禁与 API。无 FFmpeg 的环境会自动跳过对应集成用例。
+测试覆盖识别回调、翻译批次/失败降级、字幕切分与原文/译文/双语三轨输出、任务存储/续跑、单任务改选项与阶段重启、批量去重、清空已取消、替换原视频成功与回退、暂存校验失败/取消保护、NAS 登录门禁与文件夹选择 API。无 FFmpeg 的环境会自动跳过对应集成用例。
 
 ---
 
@@ -326,19 +343,23 @@ node --check subtitledock/static/app.js
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/health` | 健康检查、ASR/LLM 配置摘要 |
-| `GET` | `/api/nas/status` | NAS 是否需要登录、是否已挂载 |
-| `POST` | `/api/nas/mount` | 提交 NAS 用户名/密码并挂载（密码不回显） |
-| `GET` | `/api/inbox` | 列出 `/inbox` 视频（大小、时长、修改时间） |
-| `POST` | `/api/jobs` | 提交 `/inbox` 中的单个视频 |
+| `GET` | `/api/nas/status` | NAS 是否需要登录、是否已挂载、当前收件箱子路径 |
+| `POST` | `/api/nas/mount` | 提交 NAS 用户名/密码并挂载共享根（密码不回显） |
+| `GET` | `/api/nas/dirs?path=` | 列出共享内子文件夹（供网页选择收件箱） |
+| `POST` | `/api/nas/inbox` | 选择并保存共享内的收件箱子路径（不涉及凭据） |
+| `GET` | `/api/inbox` | 列出当前收件箱视频（大小、时长、修改时间） |
+| `POST` | `/api/jobs` | 提交收件箱中的单个视频 |
 | `POST` | `/api/jobs/batch` | 批量提交（`skip_processed` 默认 `true`；返回 `jobs` + `skipped`） |
 | `POST` | `/api/jobs/upload` | 浏览器上传视频（适合小文件） |
 | `GET` | `/api/jobs?limit=N` | 任务列表 |
 | `GET` | `/api/jobs/{id}` | 单个任务详情 |
+| `PATCH` | `/api/jobs/{id}` | 修改单个任务选项（运行中会重启受影响阶段，终态任务重新入队） |
 | `POST` | `/api/jobs/{id}/cancel` | 取消任务 |
 | `POST` | `/api/jobs/cancel-all` | 全部停止 |
 | `POST` | `/api/jobs/clear-failed` | 清空失败任务 |
+| `POST` | `/api/jobs/clear-canceled` | 清空已取消任务 |
 | `DELETE` | `/api/jobs/{id}` | 删除终态任务及其临时输出 |
-| `GET` | `/api/jobs/{id}/artifacts/{name}` | 下载产物 |
+| `GET` | `/api/jobs/{id}/artifacts/{name}` | 下载产物（字幕产物带 `track`: `source` / `translation` / `bilingual`） |
 
 `JobParams` 主要字段：
 
@@ -348,7 +369,6 @@ node --check subtitledock/static/app.js
   "source_lang": "auto",
   "model": null,
   "output_mode": "replace",
-  "bilingual": false,
   "preview_translation": true,
   "glossary": "原文=译文"
 }

@@ -122,7 +122,6 @@ def main(argv: list[str] | None = None) -> int:
             "replace=内嵌字幕并原子替换原视频（失败自动回退为外挂 SRT）"
         ),
     )
-    parser.add_argument("--bilingual", action="store_true", help="输出双语字幕（原文在上、译文在下）")
     parser.add_argument(
         "--force",
         action="store_true",
@@ -188,7 +187,6 @@ def main(argv: list[str] | None = None) -> int:
         "model": args.model or None,
         "mux": args.output_mode in {"mp4", "replace"},
         "output_mode": args.output_mode,
-        "bilingual": bool(args.bilingual),
         "glossary": glossary,
     }
 

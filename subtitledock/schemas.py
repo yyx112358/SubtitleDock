@@ -86,8 +86,6 @@ class JobParams(BaseModel):
     # replace it; fall back to a sidecar SRT when embedding is not possible.
     # None keeps the legacy behaviour driven by ``mux``.
     output_mode: Literal["sidecar", "mp4", "replace"] | None = None
-    # Stack the recognized source text above the translation for each cue.
-    bilingual: bool = False
     # Draft LLM translation shown while ASR is still running. None uses the
     # server default (PREVIEW_TRANSLATION); False skips preview calls entirely.
     preview_translation: bool | None = None
@@ -122,6 +120,10 @@ class SubmitRequest(BaseModel):
     options: JobParams = Field(default_factory=JobParams)
 
 
+class JobUpdateRequest(BaseModel):
+    options: JobParams
+
+
 class BatchRequest(BaseModel):
     options: JobParams = Field(default_factory=JobParams)
     recursive: bool = True
@@ -143,6 +145,7 @@ class ArtifactOut(BaseModel):
     kind: str
     size: int
     url: str
+    track: str = ""
 
 
 class JobOut(BaseModel):

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import Settings
-from .errors import JobActiveError, JobCancelled, SubtitleDockError
+from .errors import JobActiveError, JobCancelled, JobRestart, SubtitleDockError
 from .files import safe_output_stem
 from .nas import is_cifs_mounted
 from .pipeline import run_pipeline
@@ -54,13 +54,42 @@ def job_options_key(params: JobParams) -> str:
         "source_lang": params.source_lang,
         "model": (params.model or "").strip(),
         "output_mode": effective_output_mode(params),
-        "bilingual": bool(params.bilingual),
         "glossary": (params.glossary or "").strip(),
         "vad_filter": params.vad_filter,
         "asr": params.asr.model_dump(mode="json"),
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def param_change_scopes(old: JobParams, new: JobParams) -> set[str]:
+    """Classify which processing stages are affected by an option change."""
+    scopes: set[str] = set()
+    old_asr = {
+        "source_lang": old.source_lang,
+        "model": (old.model or "").strip(),
+        "vad_filter": old.vad_filter,
+        "asr": old.asr.model_dump(mode="json"),
+    }
+    new_asr = {
+        "source_lang": new.source_lang,
+        "model": (new.model or "").strip(),
+        "vad_filter": new.vad_filter,
+        "asr": new.asr.model_dump(mode="json"),
+    }
+    if old_asr != new_asr:
+        scopes.add("asr")
+    if (old.source_lang, old.target_lang, (old.glossary or "").strip()) != (
+        new.source_lang,
+        new.target_lang,
+        (new.glossary or "").strip(),
+    ):
+        scopes.add("translation")
+    if effective_output_mode(old) != effective_output_mode(new):
+        scopes.add("output")
+    if old.preview_translation != new.preview_translation:
+        scopes.add("preview")
+    return scopes
 
 
 @dataclass
@@ -311,6 +340,8 @@ class JobStore:
 
     @staticmethod
     def _encode_field(field_name: str, value: object) -> object:
+        if field_name == "params":
+            return value.model_dump_json() if isinstance(value, JobParams) else value
         if field_name in {"status", "stage"}:
             return value.value if isinstance(value, Enum) else value
         if field_name == "warnings":
@@ -326,6 +357,8 @@ class JobStore:
 
     def update(self, job_id: str, **fields: object) -> None:
         allowed = {
+            "params",
+            "options_key",
             "status",
             "stage",
             "progress",
@@ -359,7 +392,11 @@ class JobStore:
         unknown = set(fields) - allowed
         if unknown:
             raise ValueError(f"cannot update job fields: {sorted(unknown)}")
-        column_names = {"warnings": "warnings_json", "artifacts": "artifacts_json"}
+        column_names = {
+            "warnings": "warnings_json",
+            "artifacts": "artifacts_json",
+            "params": "params_json",
+        }
         with self._lock:
             fields["updated_at"] = utc_now_iso()
             columns = ", ".join(
@@ -472,6 +509,7 @@ class JobManager:
         self.runner = runner or run_pipeline
         self._queue: queue.Queue[str] = queue.Queue()
         self._events: dict[str, threading.Event] = {}
+        self._restart_flags: set[str] = set()
         self._state_lock = threading.RLock()
         self._stop = threading.Event()
         self._nas_ready = threading.Event()
@@ -594,11 +632,19 @@ class JobManager:
             return False
         stem = safe_output_stem(record.input_name)
         if actual in {"sidecar", "fallback_sidecar"}:
-            sidecar = input_path.parent / f"{stem}.{record.params.target_lang}.srt"
-            try:
-                return sidecar.is_file() and sidecar.stat().st_size > 0
-            except OSError:
-                return False
+            subtitle_names = [
+                artifact.name for artifact in record.artifacts if artifact.kind == "subtitle"
+            ]
+            if not subtitle_names:
+                subtitle_names = [f"{stem}.{record.params.target_lang}.srt"]
+            for name in subtitle_names:
+                sidecar = input_path.parent / name
+                try:
+                    if not sidecar.is_file() or sidecar.stat().st_size <= 0:
+                        return False
+                except OSError:
+                    return False
+            return True
         for artifact in record.artifacts:
             if actual == "mp4" and artifact.kind != "video":
                 continue
@@ -699,14 +745,131 @@ class JobManager:
 
     def clear_failed(self) -> int:
         """Delete all failed job records and their generated files."""
+        return self._clear_status(JobStatus.FAILED)
+
+    def clear_canceled(self) -> int:
+        """Delete all canceled job records and their temporary outputs."""
+        return self._clear_status(JobStatus.CANCELED)
+
+    def _clear_status(self, status: JobStatus) -> int:
         deleted = 0
-        for job_id in self.store.ids_by_status(JobStatus.FAILED):
+        for job_id in self.store.ids_by_status(status):
             try:
                 if self.delete(job_id) is not None:
                     deleted += 1
             except JobActiveError:
                 continue
         return deleted
+
+    def update_params(self, job_id: str, params: JobParams) -> tuple[JobRecord | None, str]:
+        """Apply new options to one job.
+
+        Returns ``(record, action)`` where action is one of ``missing``,
+        ``unchanged``, ``updated``, ``restart`` (running job interrupted and
+        restarted from the affected stage) or ``queued`` (terminal job reset
+        and enqueued again).
+        """
+        with self._state_lock:
+            record = self.store.get(job_id)
+            if record is None:
+                return None, "missing"
+            if params == record.params:
+                return record, "unchanged"
+            changes = param_change_scopes(record.params, params)
+            key = job_options_key(params)
+            if record.status == JobStatus.RUNNING:
+                self.store.update(job_id, params=params, options_key=key)
+                self._restart_flags.add(job_id)
+                return self.store.get(job_id), "restart"
+            if record.status == JobStatus.QUEUED:
+                self.store.update(job_id, params=params, options_key=key)
+                return self.store.get(job_id), "updated"
+            if record.status == JobStatus.DONE and changes <= {"preview"}:
+                # Preview is only a live aid while ASR runs; it does not change
+                # any final output file, so a finished job is not re-run.
+                self.store.update(job_id, params=params, options_key=key)
+                return self.store.get(job_id), "updated"
+            self._remove_job_artifacts(record)
+            self.store.update(
+                job_id,
+                params=params,
+                options_key=key,
+                status=JobStatus.QUEUED,
+                stage=Stage.QUEUED,
+                progress=0.0,
+                error=None,
+                warnings=[],
+                artifacts=[],
+                detected_language=None,
+                translated=None,
+                latest_source_text=None,
+                latest_translation_text=None,
+                latest_start=None,
+                latest_end=None,
+                latest_translation_start=None,
+                latest_translation_end=None,
+                waiting_for=None,
+                llm_prompt_tokens=0,
+                llm_completion_tokens=0,
+                llm_total_tokens=0,
+                llm_cached_tokens=0,
+                llm_requests=0,
+                stage_started_at=None,
+                started_at=None,
+                finished_at=None,
+                output_mode_actual=None,
+                result_size=None,
+                result_mtime_ns=None,
+            )
+            self._restart_flags.discard(job_id)
+            event = self._events.get(job_id)
+            if event is None:
+                event = threading.Event()
+                self._events[job_id] = event
+            else:
+                event.clear()
+            self._queue.put(job_id)
+            return self.store.get(job_id), "queued"
+
+    def _remove_job_artifacts(self, record: JobRecord) -> None:
+        """Remove files produced by a finished job before re-running it."""
+        for directory in (
+            self.settings.output_dir / record.id,
+            self.settings.work_dir / record.id,
+        ):
+            shutil.rmtree(directory, ignore_errors=True)
+        actual = record.output_mode_actual or effective_output_mode(record.params)
+        if actual in {"sidecar", "fallback_sidecar"}:
+            parent = Path(record.input_path).parent
+            for artifact in record.artifacts:
+                if artifact.kind != "subtitle":
+                    continue
+                try:
+                    (parent / artifact.name).unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("cannot remove stale sidecar %s: %s", artifact.name, exc)
+
+    def _invalidate_work_cache(self, job_id: str, changes: set[str]) -> None:
+        work_dir = self.settings.work_dir / job_id
+        names: list[str] = []
+        if "asr" in changes:
+            names = [
+                "transcript.json",
+                "transcript.signature",
+                "asr_checkpoint.jsonl",
+                "translate_checkpoint.json",
+            ]
+        elif "translation" in changes:
+            names = ["translate_checkpoint.json"]
+        for name in names:
+            try:
+                (work_dir / name).unlink(missing_ok=True)
+            except OSError:
+                pass
+        if changes - {"preview"}:
+            # Drop previously emitted preview/output files so a restarted run
+            # cannot leave artifacts from an older option set behind.
+            shutil.rmtree(self.settings.output_dir / job_id, ignore_errors=True)
 
     def _upload_copy_relative(self, input_path: str | Path) -> tuple[Path, Path] | None:
         """Return (uploads_root, resolved target) when input is an uploaded copy."""
@@ -882,63 +1045,115 @@ class JobManager:
 
         preserve_upload = False
         try:
-            work_dir.mkdir(parents=True, exist_ok=True)
-            output_dir.mkdir(parents=True, exist_ok=True)
-            result: PipelineResult = self.runner(
-                Path(record.input_path),
-                record.params,
-                self.settings,
-                work_dir,
-                output_dir,
-                report,
-                check_cancel,
-            )
-            if result.output_mode_actual == "replace":
-                # An uploaded copy is temporary and would normally be removed at
-                # job end. Keep the replaced video by moving it into the job's
-                # downloadable output folder first.
-                located = self._upload_copy_relative(record.input_path)
-                if located is not None:
-                    _, uploaded_path = located
-                    suffix = uploaded_path.suffix.lower() or ".mp4"
-                    dest = output_dir / (
-                        f"{safe_output_stem(record.input_name)}.{record.params.target_lang}{suffix}"
+            while True:
+                with self._state_lock:
+                    record = self.store.get(job_id)
+                    if record is None:
+                        return
+                    event = self._events.setdefault(job_id, threading.Event())
+                active_params = record.params
+                current_stage = Stage.PROBING.value
+
+                def check_cancel() -> None:
+                    if event.is_set():
+                        raise JobCancelled()
+                    if job_id in self._restart_flags:
+                        raise JobRestart()
+
+                try:
+                    check_cancel()
+                    work_dir.mkdir(parents=True, exist_ok=True)
+                    output_dir.mkdir(parents=True, exist_ok=True)
+                    result: PipelineResult = self.runner(
+                        Path(record.input_path),
+                        active_params,
+                        self.settings,
+                        work_dir,
+                        output_dir,
+                        report,
+                        check_cancel,
                     )
-                    try:
-                        shutil.move(str(uploaded_path), str(dest))
-                        result.artifacts.append(
-                            Artifact(name=dest.name, kind="video", size=dest.stat().st_size)
+                    if job_id in self._restart_flags:
+                        raise JobRestart()
+                    if event.is_set():
+                        raise JobCancelled()
+                    if result.output_mode_actual == "replace":
+                        # An uploaded copy is temporary and would normally be removed at
+                        # job end. Keep the replaced video by moving it into the job's
+                        # downloadable output folder first.
+                        located = self._upload_copy_relative(record.input_path)
+                        if located is not None:
+                            _, uploaded_path = located
+                            suffix = uploaded_path.suffix.lower() or ".mp4"
+                            dest = output_dir / (
+                                f"{safe_output_stem(record.input_name)}.{record.params.target_lang}{suffix}"
+                            )
+                            try:
+                                shutil.move(str(uploaded_path), str(dest))
+                                result.artifacts.append(
+                                    Artifact(name=dest.name, kind="video", size=dest.stat().st_size)
+                                )
+                            except OSError as exc:
+                                preserve_upload = True
+                                logger.warning("cannot move replaced upload to output: %s", exc)
+                                result.warnings.append(
+                                    f"替换成功，但无法把上传视频移到输出目录：{exc}"
+                                )
+                    if job_id in self._restart_flags:
+                        raise JobRestart()
+                    self.store.update(
+                        job_id,
+                        status=JobStatus.DONE,
+                        stage=Stage.DONE,
+                        progress=100.0,
+                        artifacts=result.artifacts,
+                        warnings=result.warnings,
+                        detected_language=result.detected_language,
+                        translated=result.translated,
+                        waiting_for=None,
+                        llm_prompt_tokens=max(0, int(result.llm_prompt_tokens)),
+                        llm_completion_tokens=max(0, int(result.llm_completion_tokens)),
+                        llm_total_tokens=max(0, int(result.llm_total_tokens)),
+                        llm_cached_tokens=max(0, int(result.llm_cached_tokens)),
+                        llm_requests=max(0, int(result.llm_requests)),
+                        output_mode_actual=result.output_mode_actual,
+                        result_size=result.result_size,
+                        result_mtime_ns=result.result_mtime_ns,
+                        error=None,
+                        finished_at=utc_now_iso(),
+                    )
+                    logger.info(
+                        "job %s done: %s artifacts=%d",
+                        job_id,
+                        record.input_name,
+                        len(result.artifacts),
+                    )
+                    return
+                except JobRestart:
+                    with self._state_lock:
+                        latest = self.store.get(job_id)
+                        if latest is None:
+                            return
+                        if event.is_set():
+                            raise JobCancelled()
+                        self._restart_flags.discard(job_id)
+                        changes = param_change_scopes(active_params, latest.params)
+                        self._invalidate_work_cache(job_id, changes)
+                        self.store.update(
+                            job_id,
+                            status=JobStatus.RUNNING,
+                            stage=Stage.PROBING,
+                            progress=0.0,
+                            waiting_for=None,
+                            error=None,
+                            stage_started_at=utc_now_iso(),
                         )
-                    except OSError as exc:
-                        preserve_upload = True
-                        logger.warning("cannot move replaced upload to output: %s", exc)
-                        result.warnings.append(
-                            f"替换成功，但无法把上传视频移到输出目录：{exc}"
-                        )
-            if event.is_set():
-                raise JobCancelled()
-            self.store.update(
-                job_id,
-                status=JobStatus.DONE,
-                stage=Stage.DONE,
-                progress=100.0,
-                artifacts=result.artifacts,
-                warnings=result.warnings,
-                detected_language=result.detected_language,
-                translated=result.translated,
-                waiting_for=None,
-                llm_prompt_tokens=max(0, int(result.llm_prompt_tokens)),
-                llm_completion_tokens=max(0, int(result.llm_completion_tokens)),
-                llm_total_tokens=max(0, int(result.llm_total_tokens)),
-                llm_cached_tokens=max(0, int(result.llm_cached_tokens)),
-                llm_requests=max(0, int(result.llm_requests)),
-                output_mode_actual=result.output_mode_actual,
-                result_size=result.result_size,
-                result_mtime_ns=result.result_mtime_ns,
-                error=None,
-                finished_at=utc_now_iso(),
-            )
-            logger.info("job %s done: %s artifacts=%d", job_id, record.input_name, len(result.artifacts))
+                    logger.info(
+                        "job %s options changed; restarting affected stages (%s)",
+                        job_id,
+                        ",".join(sorted(changes)) or "none",
+                    )
+                    continue
         except JobCancelled:
             self.store.update(
                 job_id,
@@ -965,6 +1180,7 @@ class JobManager:
                 self._remove_upload_copy(record.input_path)
             with self._state_lock:
                 self._events.pop(job_id, None)
+                self._restart_flags.discard(job_id)
 
     @staticmethod
     def _format_error(exc: Exception) -> str:
