@@ -109,6 +109,9 @@ let toastTimer = null;
 let refreshingJobs = false;
 let lastJobsSignature = "";
 let lastJobsSnapshot = [];
+let lastActiveJobKey = "";
+let inboxLoading = false;
+let inboxReloadPending = false;
 const lyricHistory = new Map();
 const LYRIC_IDLE_MS = 10000;
 const progressRates = new Map();
@@ -701,13 +704,24 @@ async function loadHealth() {
 }
 
 async function loadInbox() {
+  if (inboxLoading) {
+    inboxReloadPending = true;
+    return;
+  }
+  inboxLoading = true;
   const list = $("#inboxList");
-  renderNasFolder();
   try {
+    renderNasFolder();
     const files = await apiFetch("/api/inbox");
     renderInbox(files);
   } catch (err) {
     list.replaceChildren(el("div", "row empty", `无法读取收件箱：${err.message}`));
+  } finally {
+    inboxLoading = false;
+    if (inboxReloadPending) {
+      inboxReloadPending = false;
+      loadInbox();
+    }
   }
 }
 
@@ -1570,6 +1584,17 @@ async function refreshJobs() {
   try {
     const jobs = await apiFetch("/api/jobs?limit=50");
     lastJobsSnapshot = jobs;
+    const activeJobKey = jobs
+      .filter((job) => job.status === "queued" || job.status === "running")
+      .map((job) => job.id)
+      .sort()
+      .join(",");
+    if (activeJobKey !== lastActiveJobKey) {
+      lastActiveJobKey = activeJobKey;
+      // Active jobs are hidden from the inbox; refresh as tasks enter or
+      // leave the queue so candidate files appear/disappear in step.
+      loadInbox();
+    }
     for (const job of jobs) updateProgressRate(job);
     pruneProgressRates(jobs);
     pruneLyricHistory(jobs);

@@ -159,6 +159,9 @@ def test_inbox_submission_and_path_validation(settings):
         finished = _wait_job(client, job_id)
         assert finished["status"] == "done"
         assert {a["kind"] for a in finished["artifacts"]} == {"subtitle"}
+        # Once the job leaves the active queue the candidate is listed again.
+        remaining_names = [item["name"] for item in client.get("/api/inbox").json()]
+        assert "inbox video.mp4" in remaining_names
 
         bad = client.post(
             "/api/jobs",
@@ -308,6 +311,54 @@ def test_cancel_all_rejects_deleting_active_job(settings):
         assert removed.status_code == 200
         assert client.get(f"/api/jobs/{second_id}").status_code == 404
         assert client.delete(f"/api/jobs/{second_id}").status_code == 404
+
+
+def test_inbox_hides_active_jobs_until_they_leave_the_queue(settings):
+    import threading
+
+    settings.ensure_dirs()
+    settings.max_concurrent_jobs = 1
+    started = threading.Event()
+
+    def blocking_runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        report(Stage.TRANSCRIBING, 30.0)
+        started.set()
+        while True:
+            check_cancel()
+            time.sleep(0.01)
+
+    (settings.inbox_dir / "first.mp4").write_bytes(b"first")
+    (settings.inbox_dir / "second.mp4").write_bytes(b"second")
+    manager = JobManager(settings, runner=blocking_runner)
+    app = create_app(settings=settings, manager=manager)
+    with TestClient(app) as client:
+        before = {item["name"] for item in client.get("/api/inbox").json()}
+        assert before == {"first.mp4", "second.mp4"}
+
+        first = client.post("/api/jobs", json={"filename": "first.mp4", "options": {}})
+        assert first.status_code == 200, first.text
+        first_id = first.json()["id"]
+        assert started.wait(3.0)
+        second = client.post("/api/jobs", json={"filename": "second.mp4", "options": {}})
+        assert second.status_code == 200, second.text
+        second_id = second.json()["id"]
+
+        # Both the running and the queued video are hidden from the inbox.
+        assert client.get("/api/inbox").json() == []
+
+        assert client.post("/api/jobs/cancel-all").status_code == 200
+        assert _wait_job(client, first_id)["status"] == "canceled"
+        assert _wait_job(client, second_id)["status"] == "canceled"
+
+        # Leaving the queue (even as canceled) makes the candidates visible again.
+        after = {item["name"] for item in client.get("/api/inbox").json()}
+        assert after == {"first.mp4", "second.mp4"}
+
+        # Deleting the records keeps them listed.
+        assert client.delete(f"/api/jobs/{first_id}").status_code == 200
+        assert client.delete(f"/api/jobs/{second_id}").status_code == 200
+        remaining = {item["name"] for item in client.get("/api/inbox").json()}
+        assert remaining == {"first.mp4", "second.mp4"}
 
 
 def test_clear_failed_endpoint(settings):

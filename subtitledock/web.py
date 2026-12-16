@@ -434,10 +434,13 @@ def create_app(
         except OSError as exc:
             logger.warning("cannot list inbox %s: %s", directory, exc)
             return []
+        active_paths = manager.store.active_input_paths()
         for path in entries:
             if path.name.startswith(".") or not path.is_file():
                 continue
             if not settings.is_allowed_video(path.name):
+                continue
+            if str(path.resolve()) in active_paths:
                 continue
             try:
                 stat = path.stat()

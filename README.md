@@ -230,7 +230,8 @@ docker compose run --rm --no-deps app python -m subtitledock.cli download-models
 网页“本地视频文件夹（免上传）”区域：
 
 - 点击 **批量处理全部** 会递归扫描 `/inbox` 下的所有视频并提交；
-- **跳过已处理**（默认勾选）：自动跳过已成功处理且文件/参数未变化的视频；取消勾选可强制全部重跑。
+- **跳过已处理**（默认勾选）：自动跳过已成功处理且文件/参数未变化的视频；取消勾选可强制全部重跑；
+- 列表会自动隐藏当前有**排队或运行中**任务的视频：点“直接处理”或批量提交后候选文件立即消失；任务完成、失败、取消或被删除（离开队列）后会重新显示；浏览器上传的视频不受影响。
 
 跳过判定记录在 SQLite 中，依据：
 
@@ -347,7 +348,7 @@ node --check subtitledock/static/app.js
 | `POST` | `/api/nas/mount` | 提交 NAS 用户名/密码并挂载共享根（密码不回显） |
 | `GET` | `/api/nas/dirs?path=` | 列出共享内子文件夹（供网页选择收件箱） |
 | `POST` | `/api/nas/inbox` | 选择并保存共享内的收件箱子路径（不涉及凭据） |
-| `GET` | `/api/inbox` | 列出当前收件箱视频（大小、时长、修改时间） |
+| `GET` | `/api/inbox` | 列出当前收件箱视频（大小、时长、修改时间；隐藏排队/运行中的任务） |
 | `POST` | `/api/jobs` | 提交收件箱中的单个视频 |
 | `POST` | `/api/jobs/batch` | 批量提交（`skip_processed` 默认 `true`；返回 `jobs` + `skipped`） |
 | `POST` | `/api/jobs/upload` | 浏览器上传视频（适合小文件） |

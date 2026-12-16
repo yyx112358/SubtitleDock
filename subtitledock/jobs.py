@@ -455,6 +455,16 @@ class JobStore:
                 ).fetchall()
         return [row["id"] for row in rows]
 
+    def active_input_paths(self) -> set[str]:
+        """Resolved input paths of jobs currently queued or running."""
+        with self._lock:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT input_path FROM jobs WHERE status IN (?, ?)",
+                    (JobStatus.QUEUED.value, JobStatus.RUNNING.value),
+                ).fetchall()
+        return {str(row["input_path"]) for row in rows}
+
     def delete(self, job_id: str) -> bool:
         with self._lock:
             with closing(self._connect()) as conn:
