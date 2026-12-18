@@ -29,6 +29,7 @@ class Stage(str, Enum):
     DONE = "done"
     FAILED = "failed"
     CANCELED = "canceled"
+    SKIPPED = "skipped"
 
 
 class JobStatus(str, Enum):
@@ -37,9 +38,15 @@ class JobStatus(str, Enum):
     DONE = "done"
     FAILED = "failed"
     CANCELED = "canceled"
+    SKIPPED = "skipped"
 
 
-TERMINAL_STATUSES = {JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELED}
+TERMINAL_STATUSES = {
+    JobStatus.DONE,
+    JobStatus.FAILED,
+    JobStatus.CANCELED,
+    JobStatus.SKIPPED,
+}
 
 
 class AsrOptions(BaseModel):
@@ -143,6 +150,9 @@ class InboxFile(BaseModel):
     size: int
     modified_at: float
     duration: float | None = None
+    # True when the most recent job for this video was skipped by the user;
+    # the video stays in the candidate list marked as skipped.
+    skipped: bool = False
 
 
 class ArtifactOut(BaseModel):

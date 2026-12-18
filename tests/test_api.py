@@ -20,7 +20,7 @@ def _wait_job(client: TestClient, job_id: str, timeout: float = 6.0) -> dict:
         response = client.get(f"/api/jobs/{job_id}")
         assert response.status_code == 200
         data = response.json()
-        if data["status"] in {"done", "failed", "canceled"}:
+        if data["status"] in {"done", "failed", "canceled", "skipped"}:
             return data
         time.sleep(0.02)
     raise AssertionError("job did not finish in time")
@@ -532,9 +532,84 @@ def test_running_jobs_sorted_by_progress_desc(settings):
             assert _wait_job(client, job_id)["status"] == "canceled"
 
 
+def test_skip_job_returns_video_to_inbox_marked_skipped(settings):
+    import threading
+
+    settings.ensure_dirs()
+    settings.max_concurrent_jobs = 1
+    started_a = threading.Event()
+    started_c = threading.Event()
+    starts: list[str] = []
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        name = input_path.name
+        starts.append(name)
+        report(Stage.TRANSCRIBING, 25.0)
+        if name == "a.mp4":
+            started_a.set()
+        if name == "c.mp4":
+            started_c.set()
+        while True:
+            check_cancel()
+            time.sleep(0.01)
+
+    for name in ("a.mp4", "b.mp4", "c.mp4"):
+        (settings.inbox_dir / name).write_bytes(b"x")
+    manager = JobManager(settings, runner=runner)
+    app = create_app(settings=settings, manager=manager)
+    with TestClient(app) as client:
+        a_id = client.post(
+            "/api/jobs", json={"filename": "a.mp4", "options": {}}
+        ).json()["id"]
+        assert started_a.wait(3.0)
+        b_id = client.post(
+            "/api/jobs", json={"filename": "b.mp4", "options": {}}
+        ).json()["id"]
+
+        # Skipping a queued job is immediate and returns its video to the inbox
+        # with an explicit skipped marker while the running job stays hidden.
+        skipped = client.post(f"/api/jobs/{b_id}/skip")
+        assert skipped.status_code == 200, skipped.text
+        assert skipped.json()["status"] == "skipped"
+        assert skipped.json()["stage"] == "skipped"
+        inbox = {item["name"]: item for item in client.get("/api/inbox").json()}
+        assert "a.mp4" not in inbox
+        assert inbox["b.mp4"]["skipped"] is True
+        assert inbox["c.mp4"]["skipped"] is False
+
+        # Skipping a running job stops it cooperatively and lets the next queued
+        # job start; the interrupted video returns to the inbox marked skipped.
+        c_id = client.post(
+            "/api/jobs", json={"filename": "c.mp4", "options": {}}
+        ).json()["id"]
+        assert client.get(f"/api/jobs/{c_id}").json()["queue_position"] == 1
+        assert client.post(f"/api/jobs/{a_id}/skip").status_code == 200
+        finished_a = _wait_job(client, a_id)
+        assert finished_a["status"] == "skipped"
+        assert finished_a["finished_at"]
+        assert started_c.wait(4.0)
+        assert starts == ["a.mp4", "c.mp4"]
+        inbox = {item["name"]: item for item in client.get("/api/inbox").json()}
+        assert inbox["a.mp4"]["skipped"] is True
+        assert "c.mp4" not in inbox
+
+        assert client.post(f"/api/jobs/{a_id}/skip").status_code == 409
+        assert client.post("/api/jobs/missing/skip").status_code == 404
+
+        cleared = client.post("/api/jobs/clear-skipped")
+        assert cleared.status_code == 200
+        assert cleared.json()["deleted"] == 2
+        inbox = {item["name"]: item for item in client.get("/api/inbox").json()}
+        assert inbox["a.mp4"]["skipped"] is False
+        assert inbox["b.mp4"]["skipped"] is False
+        assert client.get(f"/api/jobs/{a_id}").status_code == 404
+
+        assert client.post(f"/api/jobs/{c_id}/skip").status_code == 200
+        assert _wait_job(client, c_id)["status"] == "skipped"
+
+
 def test_clear_failed_endpoint(settings):
     from subtitledock.errors import PipelineError
-
     settings.ensure_dirs()
     (settings.inbox_dir / "bad.mp4").write_bytes(b"x")
 

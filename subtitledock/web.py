@@ -188,10 +188,11 @@ def create_app(
             "/api/jobs/cancel-all",
             "/api/jobs/clear-failed",
             "/api/jobs/clear-canceled",
+            "/api/jobs/clear-skipped",
         }:
             return True
         if path.startswith("/api/jobs/") and (
-            path.endswith("/cancel") or method.upper() == "DELETE"
+            path.endswith("/cancel") or path.endswith("/skip") or method.upper() == "DELETE"
         ):
             return True
         return False
@@ -517,6 +518,7 @@ def create_app(
             logger.warning("cannot list inbox %s: %s", directory, exc)
             return []
         active_paths = manager.store.active_input_paths()
+        skipped_paths = manager.store.skipped_latest_input_paths()
         for path in entries:
             if path.name.startswith(".") or not path.is_file():
                 continue
@@ -555,6 +557,7 @@ def create_app(
                 size=stat.st_size,
                 modified_at=stat.st_mtime,
                 duration=duration,
+                skipped=str(path.resolve()) in skipped_paths,
             )
             for (path, stat), duration in zip(entries_info, durations)
         ]
@@ -745,6 +748,10 @@ def create_app(
     def clear_canceled_jobs() -> dict:
         return {"deleted": manager.clear_canceled()}
 
+    @app.post("/api/jobs/clear-skipped")
+    def clear_skipped_jobs() -> dict:
+        return {"deleted": manager.clear_skipped()}
+
     @app.get("/api/jobs/{job_id}", response_model=JobOut)
     def get_job(job_id: str) -> JobOut:
         record = manager.store.get(job_id)
@@ -784,6 +791,15 @@ def create_app(
         record = manager.cancel(job_id)
         if record is None:
             raise HTTPException(status_code=404, detail="任务不存在")
+        return job_out(record)
+
+    @app.post("/api/jobs/{job_id}/skip", response_model=JobOut)
+    def skip_job(job_id: str) -> JobOut:
+        record, action = manager.skip(job_id)
+        if record is None or action == "missing":
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if action == "terminal":
+            raise HTTPException(status_code=409, detail="任务已经结束，无法跳过。")
         return job_out(record)
 
     @app.get("/api/jobs/{job_id}/artifacts/{name}")

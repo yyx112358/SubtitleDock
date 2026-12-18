@@ -528,6 +528,20 @@ class JobStore:
                 ).fetchall()
         return [self._row_to_record(row) for row in rows]
 
+    def skipped_latest_input_paths(self) -> set[str]:
+        """Input paths whose most recent job was skipped by the user."""
+        with self._lock:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    "SELECT input_path, status FROM jobs ORDER BY rowid DESC"
+                ).fetchall()
+        latest: dict[str, str] = {}
+        for row in rows:
+            latest.setdefault(str(row["input_path"]), str(row["status"]))
+        return {
+            path for path, status in latest.items() if status == JobStatus.SKIPPED.value
+        }
+
     def delete(self, job_id: str) -> bool:
         with self._lock:
             with closing(self._connect()) as conn:
@@ -651,6 +665,7 @@ class JobManager:
         self._queue: _JobQueue = _JobQueue()
         self._events: dict[str, threading.Event] = {}
         self._restart_flags: set[str] = set()
+        self._skip_flags: set[str] = set()
         self._state_lock = threading.RLock()
         self._stop = threading.Event()
         self._nas_ready = threading.Event()
@@ -674,6 +689,7 @@ class JobManager:
             self._cleanup_orphan_uploads()
             self._stop.clear()
             self._nas_ready.clear()
+            self._skip_flags.clear()
             self._recovery_done.clear()
             # A configured NAS must be unlocked (or already mounted after an
             # in-container process restart) before workers touch /inbox.
@@ -1029,6 +1045,46 @@ class JobManager:
                 cancelled.append(record)
         return cancelled
 
+    def skip(self, job_id: str) -> tuple[JobRecord | None, str]:
+        """Skip one queued/running job, returning ``(record, action)``.
+
+        Queued jobs are removed immediately; running jobs are interrupted
+        cooperatively and recorded as skipped once the worker unwinds. A
+        skipped job's video returns to the inbox with a skipped marker.
+        """
+        upload_path: str | None = None
+        with self._state_lock:
+            record = self.store.get(job_id)
+            if record is None:
+                return None, "missing"
+            if record.status in TERMINAL_STATUSES:
+                return record, "terminal"
+            if record.status == JobStatus.QUEUED:
+                self._queue.discard(job_id)
+                self._restart_flags.discard(job_id)
+                self._skip_flags.discard(job_id)
+                self.store.update(
+                    job_id,
+                    status=JobStatus.SKIPPED,
+                    stage=Stage.SKIPPED,
+                    waiting_for=None,
+                    error=None,
+                    finished_at=utc_now_iso(),
+                )
+                upload_path = record.input_path
+                result = self.store.get(job_id)
+            else:
+                self._skip_flags.add(job_id)
+                event = self._events.get(job_id)
+                if event is None:
+                    event = threading.Event()
+                    self._events[job_id] = event
+                event.set()
+                result = self.store.get(job_id)
+        if upload_path is not None:
+            self._remove_upload_copy(upload_path)
+        return result, "ok"
+
     def delete(self, job_id: str) -> JobRecord | None:
         """Delete a finished job and its generated files. Active jobs must be stopped first."""
         with self._state_lock:
@@ -1070,6 +1126,10 @@ class JobManager:
     def clear_canceled(self) -> int:
         """Delete all canceled job records and their temporary outputs."""
         return self._clear_status(JobStatus.CANCELED)
+
+    def clear_skipped(self) -> int:
+        """Delete all skipped job records and their temporary outputs."""
+        return self._clear_status(JobStatus.SKIPPED)
 
     def _clear_status(self, status: JobStatus) -> int:
         deleted = 0
@@ -1142,6 +1202,7 @@ class JobManager:
                 result_mtime_ns=None,
             )
             self._restart_flags.discard(job_id)
+            self._skip_flags.discard(job_id)
             event = self._events.get(job_id)
             if event is None:
                 event = threading.Event()
@@ -1495,15 +1556,28 @@ class JobManager:
                     )
                     continue
         except JobCancelled:
-            self.store.update(
-                job_id,
-                status=JobStatus.CANCELED,
-                stage=Stage.CANCELED,
-                waiting_for=None,
-                finished_at=utc_now_iso(),
-                error=None,
-            )
-            logger.info("job %s canceled", job_id)
+            with self._state_lock:
+                skipped = job_id in self._skip_flags
+            if skipped:
+                self.store.update(
+                    job_id,
+                    status=JobStatus.SKIPPED,
+                    stage=Stage.SKIPPED,
+                    waiting_for=None,
+                    finished_at=utc_now_iso(),
+                    error=None,
+                )
+                logger.info("job %s skipped", job_id)
+            else:
+                self.store.update(
+                    job_id,
+                    status=JobStatus.CANCELED,
+                    stage=Stage.CANCELED,
+                    waiting_for=None,
+                    finished_at=utc_now_iso(),
+                    error=None,
+                )
+                logger.info("job %s canceled", job_id)
         except Exception as exc:  # noqa: BLE001
             logger.exception("job %s failed", job_id)
             self.store.update(
@@ -1521,6 +1595,7 @@ class JobManager:
             with self._state_lock:
                 self._events.pop(job_id, None)
                 self._restart_flags.discard(job_id)
+                self._skip_flags.discard(job_id)
 
     @staticmethod
     def _format_error(exc: Exception) -> str:

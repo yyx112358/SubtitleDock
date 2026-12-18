@@ -233,6 +233,7 @@ docker compose run --rm --no-deps app python -m subtitledock.cli download-models
 - **跳过已处理**（默认勾选）：自动跳过已成功处理且文件/参数未变化的视频；取消勾选可忽略历史记录强制重跑；
 - **跳过已有目标语言字幕**：同目录已有目标语言外挂字幕（如 `video.zh.srt`、`video.zh-CN.srt`、`video.chs.srt`）或视频内已有目标语言软字幕轨时，单任务/批量/上传都会先跳过或返回冲突提示，只有用户显式确认后才重新处理；批量接口用 `skipped[].reason="existing"` 标出，传入 `confirm_existing: true` 可强制处理；
 - 列表会自动隐藏**排队中/运行中**任务的视频，以及**已完成且结果仍有效**（替换后的原视频未改动、外挂字幕/内嵌产物仍存在）的视频：处理完成的视频不会继续留在可处理列表中；任务失败、取消、删除任务记录，或生成的外挂字幕/产物被移除后，候选视频会重新显示；浏览器上传的视频不受影响。
+- **跳过任务**：排队中或运行中的任务卡片有“跳过”按钮；跳过后任务记录标记为“已跳过”（`skipped`），视频回到本地视频文件夹列表并显示“已跳过”徽标，可直接重新处理；对应排队任务会立即移出队列，运行中任务会协作式中止。任务栏的 **清空已跳过** 可删除全部已跳过记录并移除徽标。
 
 跳过判定记录在 SQLite 中，依据：
 
@@ -352,7 +353,7 @@ node --check subtitledock/static/app.js
 | `POST` | `/api/nas/mount` | 提交 NAS 用户名/密码并挂载共享根（密码不回显） |
 | `GET` | `/api/nas/dirs?path=` | 列出共享内子文件夹（供网页选择收件箱） |
 | `POST` | `/api/nas/inbox` | 选择并保存共享内的收件箱子路径（不涉及凭据） |
-| `GET` | `/api/inbox` | 列出当前收件箱视频（大小、时长、修改时间；隐藏排队/运行中任务及已完成且结果仍有效的视频） |
+| `GET` | `/api/inbox` | 列出当前收件箱视频（大小、时长、修改时间、`skipped` 标记；隐藏排队/运行中任务及已完成且结果仍有效的视频） |
 | `POST` | `/api/jobs` | 提交收件箱中的单个视频（已有目标语言字幕时返回 409 `existing_subtitle`，加 `confirm_existing: true` 强制处理） |
 | `POST` | `/api/jobs/batch` | 批量提交（`skip_processed` 默认 `true`；已有目标字幕的视频记为 `reason="existing"`，`confirm_existing: true` 强制处理；返回 `jobs` + `skipped`） |
 | `POST` | `/api/jobs/upload` | 浏览器上传视频（适合小文件；支持 `confirm_existing` 表单字段） |
@@ -361,9 +362,11 @@ node --check subtitledock/static/app.js
 | `PATCH` | `/api/jobs/{id}` | 修改单个任务选项（运行中会重启受影响阶段，终态任务重新入队） |
 | `POST` | `/api/jobs/{id}/move-to-top` | 将排队中的任务移到候选队列顶部（非排队状态返回 409） |
 | `POST` | `/api/jobs/{id}/cancel` | 取消任务 |
+| `POST` | `/api/jobs/{id}/skip` | 跳过排队中/运行中的任务：标记为 `skipped`，视频回到候选列表并显示“已跳过”（终态任务返回 409） |
 | `POST` | `/api/jobs/cancel-all` | 全部停止 |
 | `POST` | `/api/jobs/clear-failed` | 清空失败任务 |
 | `POST` | `/api/jobs/clear-canceled` | 清空已取消任务 |
+| `POST` | `/api/jobs/clear-skipped` | 清空已跳过任务及其临时输出 |
 | `DELETE` | `/api/jobs/{id}` | 删除终态任务及其临时输出 |
 | `GET` | `/api/jobs/{id}/artifacts/{name}` | 下载产物（字幕产物带 `track`: `source` / `translation` / `bilingual`） |
 

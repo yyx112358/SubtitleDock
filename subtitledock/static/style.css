@@ -643,6 +643,7 @@ button.small { padding: 5px 9px; font-size: 12px; }
 .progress-fill.fail { background: #f87171; }
 .progress-fill.done { background: #22c55e; }
 .progress-fill.canceled { background: #9ca3af; }
+.progress-fill.skipped { background: #f59e0b; opacity: 0.55; }
 
 .row-list { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
 
@@ -730,6 +731,9 @@ button.small { padding: 5px 9px; font-size: 12px; }
 .pill.done { background: #f0fdf4; color: #166534; }
 .pill.failed { background: #fef2f2; color: #991b1b; }
 .pill.canceled { background: #f3f4f6; color: #4b5563; }
+.pill.skipped { background: #fff7ed; color: #9a3412; }
+.row.skipped-row { background: #fffaf0; }
+.row .file-name .pill { margin-left: 6px; vertical-align: middle; }
 
 .job-progress {
   display: flex;

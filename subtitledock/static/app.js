@@ -14,6 +14,7 @@ const STAGE_LABELS = {
   done: "完成",
   failed: "失败",
   canceled: "已取消",
+  skipped: "已跳过",
 };
 
 const STATUS_LABELS = {
@@ -22,6 +23,7 @@ const STATUS_LABELS = {
   done: "完成",
   failed: "失败",
   canceled: "已取消",
+  skipped: "已跳过",
 };
 
 const LANGUAGE_LABELS = {
@@ -849,9 +851,12 @@ function renderInbox(files) {
     return;
   }
   for (const file of files) {
-    const row = el("div", "row");
+    const row = el("div", file.skipped ? "row skipped-row" : "row");
     const info = el("div");
-    info.append(el("div", "file-name", file.name));
+    const nameLine = el("div", "file-name");
+    nameLine.append(file.name);
+    if (file.skipped) nameLine.append(" ", el("span", "pill skipped", "已跳过"));
+    info.append(nameLine);
     const meta = el("div", "meta");
     meta.append(formatBytes(file.size));
     const duration = Number(file.duration);
@@ -865,7 +870,7 @@ function renderInbox(files) {
       ` · ${new Date(file.modified_at * 1000).toLocaleString("zh-CN", { hour12: false })}`
     );
     info.append(meta);
-    const button = el("button", "small", "直接处理");
+    const button = el("button", "small", file.skipped ? "重新处理" : "直接处理");
     button.type = "button";
     button.addEventListener("click", () => submitInbox(file.name, button));
     row.append(info, button);
@@ -886,6 +891,7 @@ async function postInboxJob(name, options, confirmExisting) {
 }
 
 async function submitInbox(name, button) {
+  const oldText = button.textContent;
   button.disabled = true;
   button.textContent = "提交中…";
   const options = collectOptions();
@@ -910,7 +916,7 @@ async function submitInbox(name, button) {
     showToast(err.message);
   } finally {
     button.disabled = false;
-    button.textContent = "直接处理";
+    button.textContent = oldText;
   }
 }
 
@@ -1137,7 +1143,7 @@ function livePlaceholders(job) {
     } else if (!translationText) {
       translation = "（无预览，请下载字幕）";
     }
-  } else if (job.status === "failed" || job.status === "canceled") {
+  } else if (job.status === "failed" || job.status === "canceled" || job.status === "skipped") {
     if (!sourceText) source = "—";
     if (!translationText) translation = "—";
   }
@@ -1581,6 +1587,7 @@ function renderJob(job, queueRank) {
   if (job.status === "done") fill.classList.add("done");
   if (job.status === "failed") fill.classList.add("fail");
   if (job.status === "canceled") fill.classList.add("canceled");
+  if (job.status === "skipped") fill.classList.add("skipped");
   bar.append(fill);
   const progressText = el(
     "span",
@@ -1679,6 +1686,11 @@ function renderJob(job, queueRank) {
     actions.append(promote);
   }
   if (job.status === "queued" || job.status === "running") {
+    const skip = el("button", "small", "跳过");
+    skip.type = "button";
+    skip.title = "跳过该任务并停止执行，视频回到待处理列表并标记为已跳过";
+    skip.addEventListener("click", () => skipJob(job, skip));
+    actions.append(skip);
     const cancel = el("button", "small danger", "取消");
     cancel.type = "button";
     cancel.addEventListener("click", () => cancelJob(job.id, cancel));
@@ -1707,7 +1719,12 @@ function renderJob(job, queueRank) {
   edit.title = "修改该任务的选项；运行中保存后会重启受影响阶段";
   edit.addEventListener("click", () => openEditJob(job));
   actions.append(edit);
-  if (job.status === "done" || job.status === "failed" || job.status === "canceled") {
+  if (
+    job.status === "done" ||
+    job.status === "failed" ||
+    job.status === "canceled" ||
+    job.status === "skipped"
+  ) {
     const remove = el("button", "small danger", "删除");
     remove.type = "button";
     remove.title = "删除该任务记录与生成的临时输出";
@@ -1778,7 +1795,7 @@ function pruneLyricHistory(jobs) {
 }
 
 function updateJobsHeader(jobs) {
-  const counts = { queued: 0, running: 0, done: 0, failed: 0, canceled: 0 };
+  const counts = { queued: 0, running: 0, done: 0, failed: 0, canceled: 0, skipped: 0 };
   for (const job of jobs) {
     if (job.status in counts) counts[job.status] += 1;
   }
@@ -1788,6 +1805,7 @@ function updateJobsHeader(jobs) {
   if (counts.done) parts.push(`完成 ${counts.done}`);
   if (counts.failed) parts.push(`失败 ${counts.failed}`);
   if (counts.canceled) parts.push(`已取消 ${counts.canceled}`);
+  if (counts.skipped) parts.push(`已跳过 ${counts.skipped}`);
   const summary = $("#jobsSummary");
   if (summary) summary.textContent = parts.length ? `共 ${jobs.length} 个 · ${parts.join(" · ")}` : "暂无任务";
   const stopAll = $("#stopAllBtn");
@@ -1796,6 +1814,8 @@ function updateJobsHeader(jobs) {
   if (clearFailed) clearFailed.disabled = counts.failed === 0;
   const clearCanceled = $("#clearCanceledBtn");
   if (clearCanceled) clearCanceled.disabled = counts.canceled === 0;
+  const clearSkipped = $("#clearSkippedBtn");
+  if (clearSkipped) clearSkipped.disabled = counts.skipped === 0;
 }
 
 async function refreshJobs() {
@@ -1850,6 +1870,20 @@ async function moveJobToTop(job, button) {
     showToast(err.message);
     button.disabled = false;
     button.textContent = "移到队列顶部";
+  }
+}
+
+async function skipJob(job, button) {
+  button.disabled = true;
+  button.textContent = "跳过中…";
+  try {
+    await apiFetch(`/api/jobs/${encodeURIComponent(job.id)}/skip`, { method: "POST" });
+    showToast(`已跳过任务：${job.input_name}`, "success");
+    await refreshJobs();
+  } catch (err) {
+    showToast(err.message);
+    button.disabled = false;
+    button.textContent = "跳过";
   }
 }
 
@@ -1972,6 +2006,34 @@ async function clearCanceledJobs(button) {
   } finally {
     button.textContent = oldText;
     await refreshJobs();
+  }
+}
+
+async function clearSkippedJobs(button) {
+  const skipped = lastJobsSnapshot.filter((job) => job.status === "skipped");
+  if (skipped.length === 0) {
+    showToast("当前没有已跳过的任务");
+    return;
+  }
+  const confirmed = await askConfirm({
+    title: "清空已跳过任务",
+    message: `将清空全部 ${skipped.length} 个已跳过任务。\n已跳过记录及其临时输出会被删除，列表中对应视频的“已跳过”标记也会移除。`,
+    confirmText: "清空已跳过",
+    danger: true,
+  });
+  if (!confirmed) return;
+  button.disabled = true;
+  const oldText = button.textContent;
+  button.textContent = "清空中…";
+  try {
+    const data = await apiFetch("/api/jobs/clear-skipped", { method: "POST" });
+    showToast(`已清空 ${data.deleted} 个已跳过任务`, "success");
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    button.textContent = oldText;
+    await refreshJobs();
+    await loadInbox();
   }
 }
 
@@ -2425,6 +2487,7 @@ async function init() {
   $("#stopAllBtn").addEventListener("click", (event) => stopAllJobs(event.currentTarget));
   $("#clearFailedBtn").addEventListener("click", (event) => clearFailedJobs(event.currentTarget));
   $("#clearCanceledBtn").addEventListener("click", (event) => clearCanceledJobs(event.currentTarget));
+  $("#clearSkippedBtn").addEventListener("click", (event) => clearSkippedJobs(event.currentTarget));
   $("#nasFolderBtn").addEventListener("click", openNasFolderPicker);
   $("#nasFolderClose").addEventListener("click", closeNasFolderPicker);
   $("#nasFolderCancel").addEventListener("click", closeNasFolderPicker);
