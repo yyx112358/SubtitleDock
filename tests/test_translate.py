@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import time
 
 import httpx
 import pytest
 
+from subtitledock.errors import JobCancelled
 from subtitledock.translate import LLMTranslator, ResponseFormatError, TranslationError, parse_translation_payload
 from subtitledock.types import Cue
 
@@ -485,3 +487,60 @@ def test_translate_can_enable_thinking(settings):
         cancel_check=lambda: None,
     )
     assert seen == [False]
+
+
+def test_preview_translation_cancels_promptly_during_inflight_request(settings):
+    settings = settings.model_copy(
+        update={"llm_timeout_s": 5.0, "llm_max_retries": 1, "llm_retry_backoff_s": 0.01}
+    )
+
+    def slow_handler(request: httpx.Request) -> httpx.Response:
+        time.sleep(1.5)
+        return _content({"translations": ["你好"]})
+
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(slow_handler))
+    deadline = time.monotonic() + 0.15
+
+    def cancel_check() -> None:
+        if time.monotonic() >= deadline:
+            raise JobCancelled()
+
+    started = time.monotonic()
+    with pytest.raises(JobCancelled):
+        translator.translate_block(
+            "Hello",
+            source_lang="en",
+            target_lang="zh",
+            cancel_check=cancel_check,
+        )
+    assert time.monotonic() - started < 1.0
+
+
+def test_retry_backoff_stops_immediately_on_cancel(settings):
+    settings = settings.model_copy(
+        update={"llm_max_retries": 3, "llm_retry_backoff_s": 10.0}
+    )
+    attempts = 0
+
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(503, json={"error": {"message": "busy"}})
+
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(failing_handler))
+    deadline = time.monotonic() + 0.2
+
+    def cancel_check() -> None:
+        if time.monotonic() >= deadline:
+            raise JobCancelled()
+
+    started = time.monotonic()
+    with pytest.raises(JobCancelled):
+        translator.translate_block(
+            "Hello",
+            source_lang="en",
+            target_lang="zh",
+            cancel_check=cancel_check,
+        )
+    assert attempts == 1
+    assert time.monotonic() - started < 1.0

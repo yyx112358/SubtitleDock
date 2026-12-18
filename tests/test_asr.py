@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+import time
 from types import SimpleNamespace
 
 import subtitledock.asr as asr
@@ -255,3 +257,32 @@ def test_asr_checkpoint_resume_continues_from_last_segment(settings, tmp_path, m
     }
     assert events[-1][1]["latest_text"] == "three"
     assert events[-1][1]["latest_end"] == 3.0
+
+
+def test_transcribe_audio_reports_waiting_for_inference_slot(settings, monkeypatch):
+    fake_model = FakeModel()
+    monkeypatch.setattr(asr, "_get_model", lambda settings_arg, model_name: fake_model)
+    monkeypatch.setattr(asr, "_load_wav_16k_mono", lambda path: object())
+    asr._inference_slot.acquire()
+
+    def release_later() -> None:
+        time.sleep(0.25)
+        asr._inference_slot.release()
+
+    releaser = threading.Thread(target=release_later)
+    releaser.start()
+    waits: list[bool] = []
+    try:
+        asr.transcribe_audio(
+            settings,
+            "large-v3",
+            "unused.wav",
+            "en",
+            2.0,
+            lambda *args, **kwargs: None,
+            lambda: None,
+            on_wait=waits.append,
+        )
+    finally:
+        releaser.join()
+    assert waits == [True, False]

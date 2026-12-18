@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import threading
+import time
 from dataclasses import replace
 
 import pytest
@@ -20,7 +21,7 @@ def test_pipeline_with_fake_asr_and_translator_muxes_soft_subtitles(
 ):
     def fake_transcribe(
         settings_arg, model_name, audio_path, language, duration, progress_cb, cancel_check,
-        checkpoint_path=None,
+        checkpoint_path=None, on_wait=None,
     ):
         cancel_check()
         progress_cb(0.5, latest_text="Hello", latest_start=0.0, latest_end=0.6)
@@ -125,7 +126,7 @@ def test_pipeline_sidecar_writes_srt_next_to_input_without_copying_video(
 ):
     def fake_transcribe(
         settings_arg, model_name, audio_path, language, duration, progress_cb, cancel_check,
-        checkpoint_path=None,
+        checkpoint_path=None, on_wait=None,
     ):
         cancel_check()
         progress_cb(1.0, latest_text="Hello world")
@@ -175,7 +176,7 @@ def test_pipeline_per_job_vad_override(settings, sample_video, tmp_path, monkeyp
 
     def fake_transcribe(
         settings_arg, model_name, audio_path, language, duration, progress_cb, cancel_check,
-        checkpoint_path=None,
+        checkpoint_path=None, on_wait=None,
     ):
         seen["vad"] = settings_arg.asr_vad_filter
         seen["advanced"] = {
@@ -302,7 +303,7 @@ def test_pipeline_reuses_cached_transcript_on_resume(settings, sample_video, tmp
 
     def fake_transcribe(
         settings_arg, model_name, audio_path, language, duration, progress_cb, cancel_check,
-        checkpoint_path=None,
+        checkpoint_path=None, on_wait=None,
     ):
         calls["asr"] += 1
         progress_cb(1.0, latest_text="Hello", latest_start=0.0, latest_end=1.2)
@@ -354,14 +355,17 @@ def test_pipeline_preview_translates_during_asr_and_reports_full_usage(
     settings, sample_video, tmp_path, monkeypatch
 ):
     texts = ["Line one", "Line two", "Line three", "Line four"]
+    preview_done = threading.Event()
 
     def fake_transcribe(
         settings_arg, model_name, audio_path, language, duration, progress_cb, cancel_check,
-        checkpoint_path=None,
+        checkpoint_path=None, on_wait=None,
     ):
+        callback_durations: list[float] = []
         for index, text in enumerate(texts):
             start = index * 0.4
             end = start + 0.4
+            tick = time.monotonic()
             progress_cb(
                 (index + 1) / len(texts),
                 latest_text=text,
@@ -369,6 +373,18 @@ def test_pipeline_preview_translates_during_asr_and_reports_full_usage(
                 latest_end=end,
                 detected_language="en",
             )
+            callback_durations.append(time.monotonic() - tick)
+        # Recognition callbacks must not wait for the slow preview LLM call.
+        assert max(callback_durations) < 0.15
+        assert preview_done.wait(timeout=3.0)
+        time.sleep(0.05)
+        progress_cb(
+            1.0,
+            latest_text=texts[-1],
+            latest_start=1.2,
+            latest_end=1.6,
+            detected_language="en",
+        )
         return Transcript(
             language="en",
             language_probability=0.99,
@@ -411,8 +427,12 @@ def test_pipeline_preview_translates_during_asr_and_reports_full_usage(
 
         def translate_block(self, text, **kwargs):
             preview_calls.append(text)
+            time.sleep(0.25)
             lines = text.splitlines()
-            return "\n".join(f"临时译文{index}" for index in range(1, len(lines) + 1))
+            translated = "\n".join(f"临时译文{index}" for index in range(1, len(lines) + 1))
+            if len(preview_calls) >= 2:
+                preview_done.set()
+            return translated
 
         def translate(self, cues, **kwargs):
             kwargs["progress_cb"](1.0)
@@ -463,7 +483,7 @@ def test_pipeline_bilingual_srt_contains_source_and_translation(
 ):
     def fake_transcribe(
         settings_arg, model_name, audio_path, language, duration, progress_cb, cancel_check,
-        checkpoint_path=None,
+        checkpoint_path=None, on_wait=None,
     ):
         cancel_check()
         progress_cb(1.0, latest_text="Hello world")
@@ -533,7 +553,7 @@ def test_pipeline_preview_translation_can_be_disabled_per_job(
 ):
     def fake_transcribe(
         settings_arg, model_name, audio_path, language, duration, progress_cb, cancel_check,
-        checkpoint_path=None,
+        checkpoint_path=None, on_wait=None,
     ):
         cancel_check()
         for index in range(3):
@@ -590,7 +610,7 @@ def test_pipeline_preview_translation_can_be_disabled_per_job(
 def _install_fake_asr(monkeypatch, text="Hello world", language="en"):
     def fake_transcribe(
         settings_arg, model_name, audio_path, language_arg, duration, progress_cb, cancel_check,
-        checkpoint_path=None,
+        checkpoint_path=None, on_wait=None,
     ):
         cancel_check()
         progress_cb(1.0, latest_text=text, latest_start=0.0, latest_end=1.0)

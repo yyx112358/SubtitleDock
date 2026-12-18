@@ -127,8 +127,10 @@ let inboxReloadPending = false;
 const lyricHistory = new Map();
 const LYRIC_IDLE_MS = 10000;
 const progressRates = new Map();
-const RATE_WINDOW_MS = 30000;
-const MIN_RATE_SPAN_MS = 3000;
+const skipPending = new Set();
+const RATE_WINDOW_MS = 120000;
+const MIN_RATE_SPAN_MS = 6000;
+const RATE_SMOOTH_INTERVAL_MS = 4000;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -286,8 +288,8 @@ function updateTimers() {
 function formatEta(seconds) {
   const value = Number(seconds);
   if (!Number.isFinite(value) || value <= 0) return "";
-  if (value < 60) return `${Math.max(1, Math.round(value))} 秒`;
-  if (value < 3600) return `${Math.round(value / 60)} 分钟`;
+  if (value < 60) return "不足 1 分钟";
+  if (value < 3600) return `${Math.max(1, Math.round(value / 60))} 分钟`;
   const hours = Math.floor(value / 3600);
   const minutes = Math.round((value % 3600) / 60);
   if (minutes >= 60) return `${hours + 1} 小时`;
@@ -326,7 +328,13 @@ function updateProgressRate(job) {
     !metric ||
     state.kind !== metric.kind
   ) {
-    state = { stage: job.stage, kind: metric ? metric.kind : null, samples: [] };
+    state = {
+      stage: job.stage,
+      kind: metric ? metric.kind : null,
+      samples: [],
+      rate: null,
+      updatedAt: 0,
+    };
     progressRates.set(job.id, state);
   }
   if (!metric) return state;
@@ -344,40 +352,72 @@ function updateProgressRate(job) {
   while (samples.length > 2 && samples[0].t < now - RATE_WINDOW_MS) {
     samples.shift();
   }
+  if (state.rate === null && samples.length >= 2) {
+    const slope = observedRate(samples, now);
+    if (slope !== null) {
+      state.rate = slope;
+      state.updatedAt = now;
+    }
+  } else if (state.rate !== null && now - state.updatedAt >= RATE_SMOOTH_INTERVAL_MS) {
+    state.updatedAt = now;
+    const slope = observedRate(samples, now);
+    if (slope !== null) {
+      // Clamp each new observation against the smoothed rate before mixing so
+      // a single burst of yielded segments cannot collapse the ETA, and a
+      // silent decode gap cannot send it to infinity.
+      const bounded = Math.max(state.rate * 0.67, Math.min(state.rate * 1.5, slope));
+      state.rate = state.rate * 0.75 + bounded * 0.25;
+    } else {
+      // No measurable progress in the whole window: decay gently instead of
+      // keeping a stale optimistic rate forever.
+      state.rate *= 0.85;
+    }
+  }
   return state;
 }
 
-function stageRate(state) {
-  if (!state || state.samples.length < 2) return null;
-  const samples = state.samples;
+function observedRate(samples, now) {
+  if (!samples || samples.length < 2) return null;
   const t0 = samples[0].t;
   const spanMs = samples[samples.length - 1].t - t0;
   if (spanMs < MIN_RATE_SPAN_MS) return null;
-  // Least-squares slope over the sliding window is much steadier than a
-  // per-poll delta when updates arrive in bursts (e.g. Whisper segments).
-  let sumT = 0;
-  let sumV = 0;
-  let sumTT = 0;
-  let sumTV = 0;
-  for (const sample of samples) {
-    const t = (sample.t - t0) / 1000;
-    sumT += t;
-    sumV += sample.v;
-    sumTT += t * t;
-    sumTV += t * sample.v;
+  // Theil-Sen median pairwise slope: robust against step-wise progress
+  // (Whisper yields segments in bursts) and single outlier jumps.
+  const slopes = [];
+  for (let i = 0; i < samples.length; i += 1) {
+    for (let j = i + 1; j < samples.length; j += 1) {
+      const dt = (samples[j].t - samples[i].t) / 1000;
+      if (dt <= 0) continue;
+      slopes.push((samples[j].v - samples[i].v) / dt);
+    }
   }
-  const count = samples.length;
-  const denominator = count * sumTT - sumT * sumT;
-  if (denominator <= 0) return null;
-  const slope = (count * sumTV - sumT * sumV) / denominator;
-  if (!Number.isFinite(slope) || slope <= 0) return null;
-  return slope;
+  if (!slopes.length) return null;
+  slopes.sort((a, b) => a - b);
+  const median = slopes[Math.floor(slopes.length / 2)];
+  if (!Number.isFinite(median) || median <= 0) return null;
+  return median;
+}
+
+function stageRate(state) {
+  if (!state || state.rate === null) return null;
+  if (!Number.isFinite(state.rate) || state.rate <= 0) return null;
+  return state.rate;
 }
 
 function pruneProgressRates(jobs) {
   const keep = new Set(jobs.map((job) => job.id));
   for (const id of Array.from(progressRates.keys())) {
     if (!keep.has(id)) progressRates.delete(id);
+  }
+  const active = new Map(
+    jobs
+      .filter((job) => job.status === "queued" || job.status === "running")
+      .map((job) => [job.id, job])
+  );
+  // A skip request on a running job is accepted immediately but the worker
+  // reports "skipped" only after its current step unwinds.
+  for (const id of Array.from(skipPending)) {
+    if (!active.has(id)) skipPending.delete(id);
   }
 }
 
@@ -418,7 +458,10 @@ function updateJobProgressDetail(card, job, now) {
     const remaining = Math.max(0, metric.total - metric.value);
     const eta = remaining / rate;
     if (remaining > 0 && eta > 0 && eta < 86400 * 3) {
-      add(`预计本阶段还需约 ${formatEta(eta)}`, "eta");
+      add(
+        eta < 60 ? "预计本阶段不足 1 分钟" : `预计本阶段还需约 ${formatEta(eta)}`,
+        "eta"
+      );
     }
     if (job.stage === "transcribing") {
       const speed = rate;
@@ -1705,8 +1748,10 @@ function renderJob(job, queueRank) {
     actions.append(promote);
   }
   if (job.status === "queued" || job.status === "running") {
-    const skip = el("button", "small", "跳过");
+    const isSkipping = skipPending.has(job.id);
+    const skip = el("button", "small", isSkipping ? "跳过中…" : "跳过");
     skip.type = "button";
+    skip.disabled = isSkipping;
     skip.title = "跳过该任务并停止执行，视频回到待处理列表并标记为已跳过";
     skip.addEventListener("click", () => skipJob(job, skip));
     actions.append(skip);
@@ -1893,13 +1938,21 @@ async function moveJobToTop(job, button) {
 }
 
 async function skipJob(job, button) {
+  skipPending.add(job.id);
   button.disabled = true;
   button.textContent = "跳过中…";
   try {
-    await apiFetch(`/api/jobs/${encodeURIComponent(job.id)}/skip`, { method: "POST" });
-    showToast(`已跳过任务：${job.input_name}`, "success");
+    const updated = await apiFetch(`/api/jobs/${encodeURIComponent(job.id)}/skip`, {
+      method: "POST",
+    });
+    if (updated && updated.status === "skipped") {
+      showToast(`已跳过任务：${job.input_name}`, "success");
+    } else {
+      showToast(`已请求跳过，正在停止当前步骤：${job.input_name}`, "success");
+    }
     await refreshJobs();
   } catch (err) {
+    skipPending.delete(job.id);
     showToast(err.message);
     button.disabled = false;
     button.textContent = "跳过";

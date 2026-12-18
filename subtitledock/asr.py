@@ -210,10 +210,17 @@ def transcribe_audio(
     progress_cb: Callable[..., None],
     cancel_check: Callable[[], None],
     checkpoint_path: str | Path | None = None,
+    on_wait: Callable[[bool], None] | None = None,
 ) -> Transcript:
     cancel_check()
+    waiting = False
     while not _inference_slot.acquire(timeout=0.2):
         cancel_check()
+        if not waiting and on_wait is not None:
+            waiting = True
+            on_wait(True)
+    if waiting and on_wait is not None:
+        on_wait(False)
     try:
         return _transcribe_audio_locked(
             settings,

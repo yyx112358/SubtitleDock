@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import queue
 import threading
 import wave
 from contextlib import contextmanager
@@ -15,7 +16,7 @@ from urllib.parse import urlparse
 
 from .asr import transcribe_audio
 from .config import Settings
-from .errors import JobCancelled, PipelineError, ReplaceFallback
+from .errors import JobCancelled, JobRestart, PipelineError, ReplaceFallback
 from .files import safe_output_stem
 from .languages import base_language
 from .media import (
@@ -112,6 +113,97 @@ def _sum_usage(*parts: dict[str, int]) -> dict[str, int]:
         if any(key in part for part in parts):
             combined[key] = sum(int(part.get(key, 0)) for part in parts)
     return combined
+
+
+class _PreviewWorker:
+    """Translate live-preview batches off the ASR thread.
+
+    Recognition must never wait on the LLM: synchronous preview requests used
+    to stall segment progress (distorting ETA) and block cancel/skip while an
+    HTTP attempt was still in flight. Results are handed back through
+    ``on_result`` on the worker thread; the pipeline merges them into the next
+    transcription progress report.
+    """
+
+    def __init__(
+        self,
+        translator_factory: Callable[[], object],
+        *,
+        source_lang: str,
+        target_lang: str,
+        glossary: str,
+        cancel_check: Callable[[], None],
+        on_result: Callable[[str, float, float, dict[str, int]], None],
+    ) -> None:
+        self._factory = translator_factory
+        self._source_lang = source_lang
+        self._target_lang = target_lang
+        self._glossary = glossary
+        self._cancel_check = cancel_check
+        self._on_result = on_result
+        self._queue: queue.Queue[list[tuple[str, float, float]] | None] = queue.Queue()
+        self._stop = threading.Event()
+        self._broken = False
+        self._thread = threading.Thread(
+            target=self._run, name="preview-translation", daemon=True
+        )
+        self._thread.start()
+
+    @property
+    def broken(self) -> bool:
+        return self._broken
+
+    def submit(self, batch: list[tuple[str, float, float]]) -> None:
+        if not batch or self._stop.is_set() or self._broken:
+            return
+        self._queue.put(batch)
+
+    def stop(self) -> None:
+        if self._stop.is_set():
+            return
+        self._stop.set()
+        self._queue.put(None)
+        self._thread.join(timeout=0.2)
+
+    def _worker_cancel(self) -> None:
+        if self._stop.is_set():
+            raise JobCancelled()
+        self._cancel_check()
+
+    def _run(self) -> None:
+        translator = None
+        while not self._stop.is_set():
+            try:
+                batch = self._queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if batch is None:
+                break
+            try:
+                if translator is None:
+                    translator = self._factory()
+                text = translator.translate_block(  # type: ignore[attr-defined]
+                    "\n".join(item[0] for item in batch),
+                    source_lang=self._source_lang,
+                    target_lang=self._target_lang,
+                    glossary=self._glossary,
+                    cancel_check=self._worker_cancel,
+                )
+            except (JobCancelled, JobRestart):
+                break
+            except Exception as exc:  # noqa: BLE001 - preview must never fail the job
+                if not self._stop.is_set():
+                    logger.info("live preview translation disabled: %s", exc)
+                self._broken = True
+                break
+            if self._stop.is_set():
+                break
+            try:
+                usage = _usage_details(translator)
+                if text:
+                    self._on_result(text, batch[0][1], batch[-1][2], usage)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("cannot record preview translation: %s", exc)
 
 
 def _transcript_payload(
@@ -362,11 +454,33 @@ def run_pipeline(
     preview_source_lang: str | None = (
         None if params.source_lang == "auto" else params.source_lang
     )
-    preview_translator: LLMTranslator | None = None
+    preview_worker: _PreviewWorker | None = None
     preview_usage: dict[str, int] = {}
+    preview_state: dict[str, object] = {}
+    preview_lock = threading.Lock()
+    preview_finished = False
     preview_buffer: list[tuple[str, float, float]] = []
     preview_last_key: tuple[float, float, str] | None = None
     preview_disabled = not preview_enabled
+
+    def on_preview_result(
+        translated: str, start: float, end: float, usage: dict[str, int]
+    ) -> None:
+        with preview_lock:
+            if preview_finished:
+                return
+            preview_usage.clear()
+            preview_usage.update(usage)
+            preview_state["latest_translation_text"] = translated
+            preview_state["latest_translation_start"] = start
+            preview_state["latest_translation_end"] = end
+
+    def on_asr_wait(waiting: bool) -> None:
+        emit(
+            Stage.TRANSCRIBING,
+            12.0,
+            waiting_for=Stage.TRANSCRIBING.value if waiting else "",
+        )
 
     def on_asr_progress(
         fraction: float,
@@ -375,8 +489,7 @@ def run_pipeline(
         latest_end: float | None = None,
         detected_language: str | None = None,
     ) -> None:
-        nonlocal preview_source_lang, preview_translator, preview_usage
-        nonlocal preview_last_key, preview_disabled
+        nonlocal preview_source_lang, preview_worker, preview_last_key, preview_disabled
         details: dict[str, object] = {}
         if latest_text:
             details["latest_source_text"] = latest_text
@@ -403,29 +516,27 @@ def run_pipeline(
                     batch = list(preview_buffer)
                     preview_buffer.clear()
                     cancel_check()
-                    try:
-                        if preview_translator is None:
-                            preview_translator = LLMTranslator(settings)
-                        translated_block = preview_translator.translate_block(  # type: ignore[attr-defined]
-                            "\n".join(text for text, _, _ in batch),
+                    if preview_worker is not None and preview_worker.broken:
+                        preview_disabled = True
+                        preview_worker.stop()
+                        preview_worker = None
+                    if not preview_disabled and preview_worker is None:
+                        preview_worker = _PreviewWorker(
+                            lambda: LLMTranslator(settings),
                             source_lang=preview_source_lang,
                             target_lang=target_lang,
                             glossary=params.glossary,
                             cancel_check=cancel_check,
+                            on_result=on_preview_result,
                         )
-                    except JobCancelled:
-                        raise
-                    except Exception as exc:  # noqa: BLE001 - preview must never fail the job
-                        preview_disabled = True
-                        logger.info("live preview translation disabled: %s", exc)
-                    else:
-                        if translated_block:
-                            preview_usage = _usage_details(preview_translator)
-                            details["latest_translation_text"] = translated_block
-                            details["latest_translation_start"] = batch[0][1]
-                            details["latest_translation_end"] = batch[-1][2]
-                            details.update(preview_usage)
+                    if preview_worker is not None:
+                        preview_worker.submit(batch)
 
+        with preview_lock:
+            if preview_state:
+                details.update(preview_state)
+            if preview_usage:
+                details.update(preview_usage)
         emit(
             Stage.TRANSCRIBING,
             12.0 + 53.0 * max(0.0, min(1.0, fraction)),
@@ -466,47 +577,55 @@ def run_pipeline(
                 stale.unlink(missing_ok=True)
             except OSError:
                 pass
-    if transcript is not None:
-        logger.info(
-            "reusing %d cached transcript segment(s) for %s",
-            len(transcript.segments),
-            input_path.name,
-        )
-        last = transcript.segments[-1]
-        total = transcript.duration or media.duration
-        fraction = max(0.0, min(1.0, last.end / total)) if total > 0 else 1.0
-        on_asr_progress(fraction, last.text, last.start, last.end)
-    else:
-        with _exclusive_stage(
-            Stage.TRANSCRIBING,
-            cancel_check,
-            lambda: emit(Stage.TRANSCRIBING, 12.0, waiting_for=Stage.TRANSCRIBING.value),
-        ):
-            emit(Stage.TRANSCRIBING, 12.0, waiting_for="")
-            transcript = transcribe_audio(
-                asr_settings,
-                model_name,
-                audio_path,
-                source_setting,
-                media.duration,
-                on_asr_progress,
-                cancel_check,
-                checkpoint_path=work_dir / "asr_checkpoint.jsonl",
+    try:
+        if transcript is not None:
+            logger.info(
+                "reusing %d cached transcript segment(s) for %s",
+                len(transcript.segments),
+                input_path.name,
             )
-        cache_path.write_text(
-            json.dumps(
-                _transcript_payload(
-                    input_path.name, model_name, transcript, asr_signature=asr_signature
+            last = transcript.segments[-1]
+            total = transcript.duration or media.duration
+            fraction = max(0.0, min(1.0, last.end / total)) if total > 0 else 1.0
+            on_asr_progress(fraction, last.text, last.start, last.end)
+        else:
+            with _exclusive_stage(
+                Stage.TRANSCRIBING,
+                cancel_check,
+                lambda: emit(Stage.TRANSCRIBING, 12.0, waiting_for=Stage.TRANSCRIBING.value),
+            ):
+                emit(Stage.TRANSCRIBING, 12.0, waiting_for="")
+                transcript = transcribe_audio(
+                    asr_settings,
+                    model_name,
+                    audio_path,
+                    source_setting,
+                    media.duration,
+                    on_asr_progress,
+                    cancel_check,
+                    checkpoint_path=work_dir / "asr_checkpoint.jsonl",
+                    on_wait=on_asr_wait,
+                )
+            cache_path.write_text(
+                json.dumps(
+                    _transcript_payload(
+                        input_path.name, model_name, transcript, asr_signature=asr_signature
+                    ),
+                    ensure_ascii=False,
                 ),
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-            newline="\n",
-        )
-        try:
-            signature_path.write_text(asr_signature, encoding="utf-8")
-        except OSError:
-            pass
+                encoding="utf-8",
+                newline="\n",
+            )
+            try:
+                signature_path.write_text(asr_signature, encoding="utf-8")
+            except OSError:
+                pass
+    finally:
+        with preview_lock:
+            preview_finished = True
+        if preview_worker is not None:
+            preview_worker.stop()
+            preview_worker = None
     if not transcript.segments:
         raise PipelineError("没有识别到语音内容（可能是纯音乐、静音或音频过短）。")
 

@@ -6,7 +6,9 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import re
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -153,6 +155,54 @@ def _response_error_text(response: httpx.Response) -> str:
     return (response.text or f"HTTP {response.status_code}")[:600]
 
 
+def _sleep_cancellable(delay: float, cancel_check: Callable[[], None] | None) -> None:
+    """Sleep in short slices so cancel/skip requests do not wait out a backoff."""
+    deadline = time.monotonic() + delay
+    while True:
+        if cancel_check is not None:
+            cancel_check()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.1, remaining))
+
+
+def _post_cancellable(
+    client: httpx.Client,
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload: dict,
+    cancel_check: Callable[[], None],
+) -> httpx.Response:
+    """Run one blocking HTTP request on a helper thread and abort waiting on cancel.
+
+    The abandoned daemon thread exits as soon as the underlying socket timeout
+    or client close releases it; cancellation itself returns immediately so a
+    skipped job never waits up to ``llm_timeout_s``.
+    """
+    box: queue.Queue[tuple[bool, object]] = queue.Queue(maxsize=1)
+
+    def run() -> None:
+        try:
+            response = client.post(url, headers=headers, json=payload)
+        except BaseException as exc:  # noqa: BLE001 - handed back to caller thread
+            box.put((False, exc))
+        else:
+            box.put((True, response))
+
+    threading.Thread(target=run, name="llm-http", daemon=True).start()
+    while True:
+        try:
+            ok, value = box.get(timeout=0.1)
+        except queue.Empty:
+            cancel_check()
+            continue
+        if ok:
+            return value  # type: ignore[return-value]
+        raise value  # type: ignore[misc]
+
+
 class LLMTranslator:
     """Translate cues in small context-aware batches with validation/retries."""
 
@@ -206,7 +256,12 @@ class LLMTranslator:
         )
         return httpx.Client(timeout=timeout, transport=self._transport)
 
-    def _sleep_before_retry(self, attempt: int, response: httpx.Response | None = None) -> None:
+    def _sleep_before_retry(
+        self,
+        attempt: int,
+        response: httpx.Response | None = None,
+        cancel_check: Callable[[], None] | None = None,
+    ) -> None:
         delay = self.settings.llm_retry_backoff_s * (2 ** max(0, attempt - 1))
         if response is not None:
             retry_after = response.headers.get("retry-after")
@@ -216,13 +271,14 @@ class LLMTranslator:
                 except ValueError:
                     pass
         if delay > 0:
-            time.sleep(delay)
+            _sleep_cancellable(delay, cancel_check)
 
     def _post_chat(
         self,
         client: httpx.Client,
         messages: list[dict],
         use_json_mode: bool,
+        cancel_check: Callable[[], None] | None = None,
     ) -> str:
         base_url = (self.settings.llm_base_url or "").strip().rstrip("/")
         if not base_url:
@@ -248,14 +304,25 @@ class LLMTranslator:
         max_attempts = max(1, self.settings.llm_max_retries)
         failures = 0
         while True:
+            if cancel_check is not None:
+                cancel_check()
             try:
-                response = client.post(url, headers=headers, json=payload)
+                if cancel_check is None:
+                    response = client.post(url, headers=headers, json=payload)
+                else:
+                    response = _post_cancellable(
+                        client,
+                        url,
+                        headers=headers,
+                        payload=payload,
+                        cancel_check=cancel_check,
+                    )
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 failures += 1
                 if failures >= max_attempts:
                     raise TranslationError(f"LLM 请求失败：{type(exc).__name__}: {exc}") from exc
                 logger.warning("LLM network failure (%s/%s): %s", failures, max_attempts, exc)
-                self._sleep_before_retry(failures)
+                self._sleep_before_retry(failures, cancel_check=cancel_check)
                 continue
 
             # Optional fields vary across OpenAI-compatible endpoints. Drop the
@@ -300,7 +367,7 @@ class LLMTranslator:
                     max_attempts,
                     message,
                 )
-                self._sleep_before_retry(failures, response)
+                self._sleep_before_retry(failures, response, cancel_check=cancel_check)
                 continue
 
             if response.status_code >= 400:
@@ -365,7 +432,12 @@ class LLMTranslator:
         last_error: ResponseFormatError | None = None
         for attempt in range(1, max_attempts + 1):
             cancel_check()
-            content = self._post_chat(client, current, self.settings.llm_json_mode)
+            content = self._post_chat(
+                client,
+                current,
+                self.settings.llm_json_mode,
+                cancel_check=cancel_check,
+            )
             try:
                 return parse_translation_payload(content, expected_count)
             except ResponseFormatError as exc:
@@ -675,8 +747,10 @@ class LLMTranslator:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": "\n\n".join(parts)},
         ]
+        if cancel_check is not None:
+            cancel_check()
         with self._make_client() as client:
-            content = self._post_chat(client, messages, False)
+            content = self._post_chat(client, messages, False, cancel_check=cancel_check)
         lines = [normalize_text(line) for line in content.strip().splitlines()]
         cleaned = "\n".join(line for line in lines if line)
         if not cleaned:
