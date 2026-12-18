@@ -75,6 +75,6 @@ if defined INBOX_PATH echo [SubtitleDock] INBOX_HOST_PATH=%INBOX_HOST_PATH%
 docker compose up -d --build
 if errorlevel 1 exit /b 1
 echo.
-echo [SubtitleDock] Started: http://127.0.0.1:8000
+echo [SubtitleDock] Started: http://127.0.0.1:18000
 echo Logs: scripts\logs.cmd    Stop: scripts\stop.cmd    Check: scripts\doctor.cmd
 endlocal

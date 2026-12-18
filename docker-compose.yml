@@ -24,7 +24,9 @@ services:
       NAS_UNC: ${NAS_UNC:-}
       NAS_VERS: ${NAS_VERS:-3.0}
     ports:
-      - "127.0.0.1:8000:8000"
+      # Publish on a host port outside the Windows dynamic/excluded port range
+      # (1024-15000) to avoid WinNAT/WSL reserving 8000 across reboots.
+      - "127.0.0.1:18000:8000"
     volumes:
       - ./data:/data
       - ./models:/models

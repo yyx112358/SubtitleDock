@@ -101,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="递归提交本地视频文件夹中的全部视频；全部完成后关闭 Windows 主机。",
     )
-    parser.add_argument("--base-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--base-url", default="http://127.0.0.1:18000")
     parser.add_argument(
         "--target",
         choices=["zh", "en", "ja", "ko", "es", "fr", "de", "ru", "pt", "it"],
