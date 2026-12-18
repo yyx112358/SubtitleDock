@@ -444,6 +444,53 @@ def test_running_job_first_and_queued_job_can_move_to_top(settings):
         assert _wait_job(client, third_id)["status"] == "canceled"
 
 
+def test_running_jobs_sorted_by_progress_desc(settings):
+    import threading
+
+    settings.ensure_dirs()
+    settings.max_concurrent_jobs = 2
+    progress = {"high.mp4": 62.5, "low.mp4": 18.0}
+    started: list[str] = []
+    lock = threading.Lock()
+    both = threading.Event()
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        report(Stage.TRANSCRIBING, progress[input_path.name])
+        with lock:
+            started.append(input_path.name)
+            if len(started) >= 2:
+                both.set()
+        while True:
+            check_cancel()
+            time.sleep(0.01)
+
+    for name in progress:
+        (settings.inbox_dir / name).write_bytes(name.encode())
+    manager = JobManager(settings, runner=runner)
+    app = create_app(settings=settings, manager=manager)
+    with TestClient(app) as client:
+        # Submit the higher-progress job first and the lower-progress job
+        # second, so creation order alone would put the low one on top.
+        high_id = client.post(
+            "/api/jobs", json={"filename": "high.mp4", "options": {}}
+        ).json()["id"]
+        low_id = client.post(
+            "/api/jobs", json={"filename": "low.mp4", "options": {}}
+        ).json()["id"]
+        assert both.wait(4.0)
+
+        jobs = client.get("/api/jobs").json()
+        assert [(job["input_name"], job["status"]) for job in jobs[:2]] == [
+            ("high.mp4", "running"),
+            ("low.mp4", "running"),
+        ]
+        assert [job["progress"] for job in jobs[:2]] == [62.5, 18.0]
+
+        assert client.post("/api/jobs/cancel-all").status_code == 200
+        for job_id in (high_id, low_id):
+            assert _wait_job(client, job_id)["status"] == "canceled"
+
+
 def test_clear_failed_endpoint(settings):
     from subtitledock.errors import PipelineError
 

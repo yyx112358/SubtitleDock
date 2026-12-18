@@ -245,7 +245,7 @@ docker compose run --rm --no-deps app python -m subtitledock.cli download-models
 网页“任务”区域还支持：
 
 - 每个任务卡片的 **调整选项**：可修改目标/源语言、模型、输出模式、VAD、实时预览、术语表和高级识别参数。运行中保存会中断并重启受影响阶段（已完成音频提取会复用，未变化的识别/翻译检查点也会复用）；排队中直接生效；已完成/失败/已取消任务保存后重新入队（已完成任务仅修改实时预览不会重跑）。
-- **任务排序与插队**：任务列表把运行中的任务固定在最上方，其后按实际队列顺序显示排队任务（带“排队第 N 位”），终态任务按最新在前；排队中的任务有 **移到队列顶部** 按钮，会优先被下一个空闲 worker 取走。
+- **任务排序与插队**：任务列表把运行中的任务固定在最上方，并按当前进度从高到低排列；其后按实际队列顺序显示排队任务（带“排队第 N 位”），终态任务按最新在前；排队中的任务有 **移到队列顶部** 按钮，会优先被下一个空闲 worker 取走。
 - **清空已取消** / **清空失败**：一键删除对应终态任务记录和临时输出；单个任务卡片上也有“删除”。
 
 命令行批处理（Windows）：
@@ -356,7 +356,7 @@ node --check subtitledock/static/app.js
 | `POST` | `/api/jobs` | 提交收件箱中的单个视频（已有目标语言字幕时返回 409 `existing_subtitle`，加 `confirm_existing: true` 强制处理） |
 | `POST` | `/api/jobs/batch` | 批量提交（`skip_processed` 默认 `true`；已有目标字幕的视频记为 `reason="existing"`，`confirm_existing: true` 强制处理；返回 `jobs` + `skipped`） |
 | `POST` | `/api/jobs/upload` | 浏览器上传视频（适合小文件；支持 `confirm_existing` 表单字段） |
-| `GET` | `/api/jobs?limit=N` | 任务列表（运行中置顶 → 排队中按队列顺序 → 终态最新在前；含 `queue_position`） |
+| `GET` | `/api/jobs?limit=N` | 任务列表（运行中按进度从高到低置顶 → 排队中按队列顺序 → 终态最新在前；含 `queue_position`） |
 | `GET` | `/api/jobs/{id}` | 单个任务详情 |
 | `PATCH` | `/api/jobs/{id}` | 修改单个任务选项（运行中会重启受影响阶段，终态任务重新入队） |
 | `POST` | `/api/jobs/{id}/move-to-top` | 将排队中的任务移到候选队列顶部（非排队状态返回 409） |

@@ -1087,6 +1087,28 @@ async function handleUpload(event) {
   }
 }
 
+function orderJobsForDisplay(jobs) {
+  const rankOf = (job) =>
+    job.status === "running" ? 0 : job.status === "queued" ? 1 : 2;
+  return jobs
+    .map((job, index) => ({ job, index }))
+    .sort((a, b) => {
+      const ra = rankOf(a.job);
+      const rb = rankOf(b.job);
+      if (ra !== rb) return ra - rb;
+      if (ra === 0) {
+        const diff = Number(b.job.progress || 0) - Number(a.job.progress || 0);
+        if (Math.abs(diff) > 1e-9) return diff;
+      } else if (ra === 1) {
+        const pa = Number(a.job.queue_position ?? 1e9);
+        const pb = Number(b.job.queue_position ?? 1e9);
+        if (pa !== pb) return pa - pb;
+      }
+      return a.index - b.index;
+    })
+    .map((item) => item.job);
+}
+
 function renderJobs(jobs) {
   const list = $("#jobList");
   list.replaceChildren();
@@ -1094,7 +1116,7 @@ function renderJobs(jobs) {
     list.append(el("div", "empty-state", "还没有任务。"));
     return;
   }
-  for (const job of jobs) {
+  for (const job of orderJobsForDisplay(jobs)) {
     const rank = job.status === "queued" ? job.queue_position || null : null;
     list.append(renderJob(job, rank));
   }

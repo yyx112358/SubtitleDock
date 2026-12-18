@@ -695,18 +695,19 @@ def create_app(
 
     @app.get("/api/jobs", response_model=list[JobOut])
     def list_jobs(limit: int = Query(default=50, ge=1, le=5000)) -> list[JobOut]:
-        # Display order: running jobs first, then waiting jobs in queue order,
-        # then finished jobs newest first. Active jobs are always included even
-        # if they fall outside the newest ``limit`` records.
+        # Display order: running jobs first (most progress on top), then
+        # waiting jobs in queue order, then finished jobs newest first. Active
+        # jobs are always included even if they fall outside the newest
+        # ``limit`` records.
         active = manager.store.active_records()
         positions = manager.queue_positions()
         active_ids = {record.id for record in active}
         active.sort(
             key=lambda record: (
                 0 if record.status == JobStatus.RUNNING else 1,
-                positions.get(record.id, 10**9)
-                if record.status == JobStatus.QUEUED
-                else 0,
+                -float(record.progress or 0.0)
+                if record.status == JobStatus.RUNNING
+                else positions.get(record.id, 10**9),
             )
         )
         active = active[:limit]
