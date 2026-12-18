@@ -518,6 +518,16 @@ class JobStore:
                 ).fetchall()
         return [self._row_to_record(row) for row in rows]
 
+    def done_records(self) -> list[JobRecord]:
+        """All successfully completed jobs, newest first."""
+        with self._lock:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    "SELECT * FROM jobs WHERE status = ? ORDER BY rowid DESC",
+                    (JobStatus.DONE.value,),
+                ).fetchall()
+        return [self._row_to_record(row) for row in rows]
+
     def delete(self, job_id: str) -> bool:
         with self._lock:
             with closing(self._connect()) as conn:
@@ -835,6 +845,29 @@ class JobManager:
     def submit(self, params: JobParams, input_path: str | Path, input_name: str) -> JobRecord:
         with self._state_lock:
             return self._submit_locked(params, input_path, input_name)
+
+    def processed_input_paths(
+        self, stats: dict[str, object] | None = None
+    ) -> set[str]:
+        """Resolved input paths of completed jobs whose output is still valid."""
+        processed: set[str] = set()
+        for record in self.store.done_records():
+            try:
+                resolved = str(Path(record.input_path).resolve())
+            except OSError:
+                continue
+            if stats is not None:
+                stat = stats.get(resolved)
+                if stat is None:
+                    continue
+            else:
+                try:
+                    stat = Path(record.input_path).stat()
+                except OSError:
+                    continue
+            if self._processed_still_valid(record, stat):
+                processed.add(resolved)
+        return processed
 
     def _processed_still_valid(self, record: JobRecord, stat: object) -> bool:
         """Whether a finished job's output is still present for this source file."""

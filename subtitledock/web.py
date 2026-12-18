@@ -529,6 +529,16 @@ def create_app(
             except OSError:
                 continue
             entries_info.append((path, stat))
+        if entries_info:
+            processed_paths = manager.processed_input_paths(
+                {str(path.resolve()): stat for path, stat in entries_info}
+            )
+            if processed_paths:
+                entries_info = [
+                    (path, stat)
+                    for path, stat in entries_info
+                    if str(path.resolve()) not in processed_paths
+                ]
         if not entries_info:
             return []
         # Probing over SMB can take a moment; a few workers keep the list fast.

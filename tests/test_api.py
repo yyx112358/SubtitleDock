@@ -137,6 +137,43 @@ def test_upload_rejects_bad_extension_and_cleans_up(settings):
         assert not any(settings.uploads_dir.rglob("*.exe"))
 
 
+def test_inbox_hides_completed_sidecar_job_until_output_is_gone(settings):
+    settings.ensure_dirs()
+    video = settings.inbox_dir / "done.mp4"
+    video.write_bytes(b"done video")
+
+    def sidecar_runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        text = "1\n00:00:00,000 --> 00:00:01,000\n你好\n"
+        sidecar = input_path.parent / "done.zh.srt"
+        sidecar.write_text(text, encoding="utf-8")
+        artifact = output_dir / "done.zh.srt"
+        artifact.write_text(text, encoding="utf-8")
+        return PipelineResult(
+            artifacts=[Artifact("done.zh.srt", "subtitle", artifact.stat().st_size)],
+            warnings=[],
+            detected_language="ja",
+            translated=True,
+        )
+
+    manager = JobManager(settings, runner=sidecar_runner)
+    app = create_app(settings=settings, manager=manager)
+    with TestClient(app) as client:
+        assert [item["name"] for item in client.get("/api/inbox").json()] == ["done.mp4"]
+        job_id = client.post(
+            "/api/jobs",
+            json={
+                "filename": "done.mp4",
+                "options": {"target_lang": "zh", "source_lang": "ja", "output_mode": "sidecar"},
+            },
+        ).json()["id"]
+        assert _wait_job(client, job_id)["status"] == "done"
+        assert client.get("/api/inbox").json() == []
+
+        # If the produced subtitle disappears, the video becomes processable again.
+        (settings.inbox_dir / "done.zh.srt").unlink()
+        assert [item["name"] for item in client.get("/api/inbox").json()] == ["done.mp4"]
+
+
 def test_inbox_submission_and_path_validation(settings):
     settings.ensure_dirs()
     sample = settings.inbox_dir / "inbox video.mp4"
@@ -151,15 +188,19 @@ def test_inbox_submission_and_path_validation(settings):
             "/api/jobs",
             json={
                 "filename": "inbox video.mp4",
-                "options": {"target_lang": "en", "source_lang": "zh", "mux": False},
+                "options": {"target_lang": "en", "source_lang": "zh", "mux": True},
             },
         )
         assert response.status_code == 200, response.text
         job_id = response.json()["id"]
         finished = _wait_job(client, job_id)
         assert finished["status"] == "done"
-        assert {a["kind"] for a in finished["artifacts"]} == {"subtitle"}
-        # Once the job leaves the active queue the candidate is listed again.
+        assert {a["kind"] for a in finished["artifacts"]} == {"subtitle", "video"}
+        # A completed job whose output is still valid stays hidden from the
+        # candidate list instead of reappearing once it leaves the queue.
+        assert "inbox video.mp4" not in [item["name"] for item in client.get("/api/inbox").json()]
+        # Deleting the completed record makes the source video a candidate again.
+        assert client.delete(f"/api/jobs/{job_id}").status_code == 200
         remaining_names = [item["name"] for item in client.get("/api/inbox").json()]
         assert "inbox video.mp4" in remaining_names
 
