@@ -945,6 +945,15 @@ button.danger.compact {
 
 .download-link:hover { background: #dbeafe; }
 
+.open-video-link {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+  color: #047857;
+  font-weight: 600;
+}
+
+.open-video-link:hover { background: #dcfce7; }
+
 .job-error {
   margin-top: 9px;
   padding: 8px 10px;

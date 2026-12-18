@@ -175,6 +175,9 @@ class JobOut(BaseModel):
     error: str | None = None
     warnings: list[str] = Field(default_factory=list)
     artifacts: list[ArtifactOut] = Field(default_factory=list)
+    # Inline video URL opened from the task card (output video when present,
+    # otherwise the source video). None when no video file is available.
+    video_url: str | None = None
     detected_language: str | None = None
     translated: bool | None = None
     latest_source_text: str | None = None

@@ -1271,3 +1271,92 @@ def test_ui_preferences_backup_roundtrip(settings):
         )
         assert restored.status_code == 200
         assert restored.json()["preferences"] == prefs
+
+
+def test_open_job_video_streams_output_or_source(settings):
+    settings.ensure_dirs()
+    source_bytes = b"0123456789"
+    (settings.inbox_dir / "play me.mp4").write_bytes(source_bytes)
+
+    with _client(settings) as client:
+        # sidecar: no video artifact, so the source video itself is opened inline
+        sidecar = client.post(
+            "/api/jobs",
+            json={
+                "filename": "play me.mp4",
+                "options": {"target_lang": "zh", "source_lang": "en", "mux": False},
+            },
+        )
+        assert sidecar.status_code == 200, sidecar.text
+        sidecar_job = sidecar.json()
+        assert sidecar_job["video_url"] == f"/api/jobs/{sidecar_job['id']}/video"
+        finished = _wait_job(client, sidecar_job["id"])
+        assert finished["status"] == "done"
+        assert finished["video_url"] == sidecar_job["video_url"]
+
+        response = client.get(sidecar_job["video_url"])
+        assert response.status_code == 200
+        assert response.content == source_bytes
+        assert response.headers["content-type"].startswith("video/mp4")
+        assert response.headers["content-disposition"].startswith("inline")
+        assert response.headers["accept-ranges"] == "bytes"
+
+        partial = client.get(sidecar_job["video_url"], headers={"Range": "bytes=2-5"})
+        assert partial.status_code == 206
+        assert partial.content == b"2345"
+        assert partial.headers["content-range"] == "bytes 2-5/10"
+
+        # mp4 output: the task card opens the newly generated (subtitled) MP4.
+        muxed = client.post(
+            "/api/jobs",
+            json={
+                "filename": "play me.mp4",
+                "options": {"target_lang": "zh", "source_lang": "en", "mux": True},
+            },
+        )
+        assert muxed.status_code == 200, muxed.text
+        muxed_job = muxed.json()
+        finished = _wait_job(client, muxed_job["id"])
+        assert finished["status"] == "done"
+        assert finished["video_url"] == f"/api/jobs/{finished['id']}/video"
+        artifact_response = client.get(finished["video_url"])
+        assert artifact_response.status_code == 200
+        assert artifact_response.content == b"fake-mp4-data"
+        assert artifact_response.headers["content-type"].startswith("video/mp4")
+        assert artifact_response.headers["content-disposition"].startswith("inline")
+
+        # Once the source video is gone, source-based links return 404 while
+        # generated video artifacts in the output directory remain openable.
+        (settings.inbox_dir / "play me.mp4").unlink()
+        assert client.get(finished["video_url"]).content == b"fake-mp4-data"
+        assert client.get(sidecar_job["video_url"]).status_code == 404
+        assert client.get("/api/jobs/nope/video").status_code == 404
+
+
+def test_open_video_hidden_after_upload_sidecar_cleanup(settings):
+    settings.ensure_dirs()
+    with _client(settings) as client:
+        upload = client.post(
+            "/api/jobs/upload",
+            files={"files": ("upload.mp4", b"uploaded-bytes", "video/mp4")},
+            data={"options": json.dumps({"target_lang": "zh", "source_lang": "en", "mux": False})},
+        )
+        assert upload.status_code == 200, upload.text
+        job = upload.json()["jobs"][0]
+        finished = _wait_job(client, job["id"])
+        assert finished["status"] == "done"
+        # The temporary upload copy is cleaned up and no video artifact exists.
+        assert finished["video_url"] is None
+        assert client.get(f"/api/jobs/{job['id']}/video").status_code == 404
+
+        upload_mp4 = client.post(
+            "/api/jobs/upload",
+            files={"files": ("upload2.mp4", b"uploaded-bytes-2", "video/mp4")},
+            data={"options": json.dumps({"target_lang": "zh", "source_lang": "en", "mux": True})},
+        )
+        assert upload_mp4.status_code == 200, upload_mp4.text
+        job2 = upload_mp4.json()["jobs"][0]
+        finished2 = _wait_job(client, job2["id"])
+        assert finished2["status"] == "done"
+        assert finished2["video_url"] == f"/api/jobs/{job2['id']}/video"
+        assert client.get(finished2["video_url"]).content == b"fake-mp4-data"

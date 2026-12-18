@@ -41,6 +41,7 @@ from .schemas import (
     SubmitRequest,
     UploadResponse,
 )
+from .types import Artifact
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -57,6 +58,32 @@ PREF_COOKIE = "sd_pref_id"
 PREF_COOKIE_MAX_AGE = 60 * 60 * 24 * 365 * 5
 PREF_MAX_BYTES = 64 * 1024
 PREF_CLIENT_RE = re.compile(r"^[0-9a-f]{32}$")
+VIDEO_MEDIA_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".ts": "video/mp2t",
+    ".flv": "video/x-flv",
+    ".wmv": "video/x-ms-wmv",
+}
+
+
+def _video_media_type(path: Path) -> str:
+    return VIDEO_MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
+
+
+def _artifact_path(settings: Settings, record: JobRecord, artifact: Artifact) -> Path | None:
+    """Resolve a job artifact inside its output directory, or None if invalid."""
+    output_root = (settings.output_dir / record.id).resolve()
+    path = (output_root / artifact.name).resolve()
+    try:
+        path.relative_to(output_root)
+    except ValueError:
+        return None
+    return path
 
 
 def _validation_message(exc: ValidationError) -> str:
@@ -84,7 +111,11 @@ def _existing_subtitle_conflict(existing: list[str], target_lang: str) -> JSONRe
     )
 
 
-def to_job_out(record: JobRecord, queue_position: int | None = None) -> JobOut:
+def to_job_out(
+    record: JobRecord,
+    queue_position: int | None = None,
+    video_url: str | None = None,
+) -> JobOut:
     artifacts = [
         ArtifactOut(
             name=artifact.name,
@@ -106,6 +137,7 @@ def to_job_out(record: JobRecord, queue_position: int | None = None) -> JobOut:
         error=record.error,
         warnings=record.warnings,
         artifacts=artifacts,
+        video_url=video_url,
         detected_language=record.detected_language,
         translated=record.translated,
         latest_source_text=record.latest_source_text,
@@ -165,13 +197,50 @@ def create_app(
     app.state.mounter = mounter
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    def _is_upload_source(record: JobRecord) -> bool:
+        """Whether the input path is a temporary browser-upload copy."""
+        try:
+            source = Path(os.path.abspath(record.input_path))
+            uploads = Path(os.path.abspath(settings.uploads_dir))
+            return source != uploads and source.is_relative_to(uploads)
+        except (OSError, ValueError):
+            return False
+
+    def job_video_url(record: JobRecord) -> str | None:
+        if any(artifact.kind == "video" for artifact in record.artifacts):
+            return f"/api/jobs/{record.id}/video"
+        # Upload copies are deleted when the job ends; without a video artifact
+        # (for example "sidecar" mode) there is no video left to open.
+        if _is_upload_source(record) and record.status not in {
+            JobStatus.QUEUED,
+            JobStatus.RUNNING,
+        }:
+            return None
+        return f"/api/jobs/{record.id}/video"
+
+    def job_video_path(record: JobRecord) -> Path | None:
+        for artifact in record.artifacts:
+            if artifact.kind != "video":
+                continue
+            path = _artifact_path(settings, record, artifact)
+            if path is not None and path.is_file():
+                return path
+        source = Path(record.input_path)
+        if source.is_file():
+            return source
+        return None
+
     def job_out(record: JobRecord) -> JobOut:
         position = (
             manager.queue_position(record.id)
             if record.status == JobStatus.QUEUED
             else None
         )
-        return to_job_out(record, queue_position=position)
+        return to_job_out(
+            record,
+            queue_position=position,
+            video_url=job_video_url(record),
+        )
 
     nas_open_paths = {"/api/health", "/api/nas/status", "/api/nas/mount"}
     duration_cache: dict[str, tuple[int, float, float | None]] = {}
@@ -802,6 +871,23 @@ def create_app(
             raise HTTPException(status_code=409, detail="任务已经结束，无法跳过。")
         return job_out(record)
 
+    @app.get("/api/jobs/{job_id}/video")
+    def open_job_video(job_id: str) -> FileResponse:
+        """Stream the task's video inline for playback in a browser tab."""
+        record = manager.store.get(job_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        path = job_video_path(record)
+        if path is None:
+            raise HTTPException(status_code=404, detail="视频文件不存在或已被清理")
+        return FileResponse(
+            path,
+            media_type=_video_media_type(path),
+            filename=path.name,
+            content_disposition_type="inline",
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.get("/api/jobs/{job_id}/artifacts/{name}")
     def download_artifact(job_id: str, name: str) -> FileResponse:
         record = manager.store.get(job_id)
@@ -810,12 +896,9 @@ def create_app(
         artifact = next((item for item in record.artifacts if item.name == name), None)
         if artifact is None:
             raise HTTPException(status_code=404, detail="产物不存在")
-        output_root = (settings.output_dir / job_id).resolve()
-        path = (output_root / artifact.name).resolve()
-        try:
-            path.relative_to(output_root)
-        except ValueError as exc:
-            raise HTTPException(status_code=404, detail="产物不存在") from exc
+        path = _artifact_path(settings, record, artifact)
+        if path is None:
+            raise HTTPException(status_code=404, detail="产物不存在")
         if not path.is_file():
             raise HTTPException(status_code=404, detail="产物文件已不存在")
         suffix = path.suffix.lower()
@@ -823,8 +906,8 @@ def create_app(
             media_type = "application/x-subrip"
         elif suffix == ".json":
             media_type = "application/json"
-        elif suffix == ".mp4":
-            media_type = "video/mp4"
+        elif suffix in VIDEO_MEDIA_TYPES:
+            media_type = _video_media_type(path)
         else:
             media_type = "application/octet-stream"
         return FileResponse(path, media_type=media_type, filename=artifact.name)

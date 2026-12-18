@@ -1519,6 +1519,7 @@ function jobStructureKey(job) {
     job.translated,
     job.error,
     job.warnings || [],
+    job.video_url || "",
     (job.artifacts || []).map((artifact) => [artifact.name, artifact.kind, artifact.size, artifact.track || ""]),
     job.params.target_lang,
     job.params.source_lang,
@@ -1674,6 +1675,14 @@ function renderJob(job, queueRank) {
   }
 
   const actions = el("div", "job-actions");
+  if (job.video_url) {
+    const openVideo = el("a", "download-link open-video-link", "打开视频");
+    openVideo.href = job.video_url;
+    openVideo.target = "_blank";
+    openVideo.rel = "noopener";
+    openVideo.title = "在新标签页打开视频；浏览器不支持的编码（如部分 MKV/AVI）会转为下载";
+    actions.append(openVideo);
+  }
   if (job.status === "queued") {
     const promote = el("button", "small", "移到队列顶部");
     promote.type = "button";
