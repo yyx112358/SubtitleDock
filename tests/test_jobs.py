@@ -52,7 +52,7 @@ def test_job_store_roundtrip_and_interrupted_recovery(settings):
     store.create(queued)
     store.update(
         "running1",
-        artifacts=[Artifact("a.srt", "subtitle", 12)],
+        artifacts=[Artifact("a.srt", "subtitle", 12, track="source")],
         warnings=["w"],
         translated=True,
         detected_language="en",
@@ -75,7 +75,7 @@ def test_job_store_roundtrip_and_interrupted_recovery(settings):
     assert loaded is not None
     assert loaded.params.target_lang == "ja"
     assert loaded.params.glossary == "A=B"
-    assert loaded.artifacts == [Artifact("a.srt", "subtitle", 12)]
+    assert loaded.artifacts == [Artifact("a.srt", "subtitle", 12, track="source")]
     assert loaded.warnings == ["w"]
     assert loaded.translated is True
     assert loaded.detected_language == "en"

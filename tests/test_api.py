@@ -1360,3 +1360,48 @@ def test_open_video_hidden_after_upload_sidecar_cleanup(settings):
         assert finished2["status"] == "done"
         assert finished2["video_url"] == f"/api/jobs/{job2['id']}/video"
         assert client.get(finished2["video_url"]).content == b"fake-mp4-data"
+
+
+def test_job_out_preserves_subtitle_track(settings):
+    settings.ensure_dirs()
+    (settings.inbox_dir / "tracks.mp4").write_bytes(b"video")
+    runner_artifacts = [
+        Artifact("tracks.ja.srt", "subtitle", 3, track="source"),
+        Artifact("tracks.zh.srt", "subtitle", 4, track="translation"),
+        Artifact("tracks.zh.bilingual.srt", "subtitle", 5, track="bilingual"),
+        Artifact("tracks.transcript.json", "transcript", 2),
+    ]
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        for artifact in runner_artifacts:
+            out = output_dir / artifact.name
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"x" * artifact.size)
+        return PipelineResult(
+            artifacts=runner_artifacts, warnings=[], detected_language="ja", translated=True
+        )
+
+    settings.ensure_dirs()
+    manager = JobManager(settings, runner=runner)
+    app = create_app(settings=settings, manager=manager)
+    from fastapi.testclient import TestClient
+
+    with TestClient(app) as client:
+        job = client.post(
+            "/api/jobs",
+            json={"filename": "tracks.mp4", "options": {"target_lang": "zh", "source_lang": "ja"}},
+        ).json()
+        finished = _wait_job(client, job["id"])
+        assert finished["status"] == "done"
+        tracks = {
+            artifact["name"]: artifact["track"]
+            for artifact in finished["artifacts"]
+            if artifact["kind"] == "subtitle"
+        }
+        assert tracks == {
+            "tracks.ja.srt": "source",
+            "tracks.zh.srt": "translation",
+            "tracks.zh.bilingual.srt": "bilingual",
+        }
+        listed = client.get("/api/jobs?limit=5").json()
+        assert listed[0]["artifacts"] == finished["artifacts"]

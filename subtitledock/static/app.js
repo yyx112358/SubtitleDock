@@ -74,22 +74,32 @@ const TRACK_LABELS = {
   bilingual: "双语",
 };
 
-function trackLabel(artifact) {
+function trackLabel(artifact, job) {
   if (!artifact || artifact.kind !== "subtitle") return "";
-  return TRACK_LABELS[artifact.track] || "";
+  if (artifact.track) return TRACK_LABELS[artifact.track] || "";
+  // Older API payloads omit `track`; recover the role from the file name so
+  // the three subtitle tracks stay distinguishable.
+  const name = String(artifact.name || "").toLowerCase();
+  if (/\.bilingual\.srt$/.test(name)) return TRACK_LABELS.bilingual;
+  if (!job) return "";
+  if (job.translated === false) return TRACK_LABELS.source;
+  if (/\.source\.srt$/.test(name)) return TRACK_LABELS.source;
+  const target = String(job.params && job.params.target_lang ? job.params.target_lang : "").toLowerCase();
+  if (target && name.endsWith(`.${target}.srt`)) return TRACK_LABELS.translation;
+  return TRACK_LABELS.source;
 }
 
-function artifactDownloadLabel(artifact) {
+function artifactDownloadLabel(artifact, job) {
   if (artifact.kind === "subtitle") {
-    const label = trackLabel(artifact);
+    const label = trackLabel(artifact, job);
     return label ? `下载${label} SRT` : "下载 SRT";
   }
   return ARTIFACT_LABELS[artifact.kind] || "下载文件";
 }
 
-function artifactViewLabel(artifact) {
+function artifactViewLabel(artifact, job) {
   if (artifact.kind === "subtitle") {
-    const label = trackLabel(artifact);
+    const label = trackLabel(artifact, job);
     return label ? `查看${label}` : "查看字幕";
   }
   return artifact.kind === "transcript" ? "查看原文" : "查看";
@@ -1403,7 +1413,7 @@ async function openArtifactPreview(job, artifact) {
   previewState.text = "";
   previewState.artifact = artifact;
   previewState.job = job;
-  const track = trackLabel(artifact);
+  const track = trackLabel(artifact, job);
   $("#previewTitle").textContent = `${isSubtitle ? (track ? `${track}字幕` : "字幕") : "原文转写"} · ${artifact.name}`;
   $("#previewSub").textContent = `${job.input_name} · ${formatBytes(artifact.size)}`;
   const download = $("#previewDownload");
@@ -1710,14 +1720,14 @@ function renderJob(job, queueRank) {
       const view = el(
         "button",
         "small preview-btn",
-        artifactViewLabel(artifact)
+        artifactViewLabel(artifact, job)
       );
       view.type = "button";
       view.title = `在悬浮窗口中查看 ${artifact.name}，可复制或下载`;
       view.addEventListener("click", () => openArtifactPreview(job, artifact));
       actions.append(view);
     }
-    const link = el("a", "download-link", artifactDownloadLabel(artifact));
+    const link = el("a", "download-link", artifactDownloadLabel(artifact, job));
     link.href = artifact.url;
     link.download = artifact.name;
     link.title = `${artifact.name}（${formatBytes(artifact.size)}）`;

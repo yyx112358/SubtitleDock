@@ -219,6 +219,7 @@ class JobStore:
                     name=str(item.get("name", "")),
                     kind=str(item.get("kind", "")),
                     size=int(item.get("size", 0) or 0),
+                    track=str(item.get("track", "") or ""),
                 )
             )
         return JobRecord(
