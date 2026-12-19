@@ -9,8 +9,9 @@ services:
     image: subtitledock:local
     restart: unless-stopped
     # Required when NAS_UNC is set: the web login page mounts the SMB/CIFS
-    # share at /inbox from inside the container. No credentials are stored in
-    # .env, compose secrets, the database or the host filesystem.
+    # share at /inbox from inside the container. Credentials are never stored
+    # in plaintext; the optional "remember password" checkbox saves an
+    # encrypted blob under /data (see SECURITY.md).
     privileged: true
     env_file:
       - .env

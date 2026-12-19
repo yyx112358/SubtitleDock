@@ -712,6 +712,160 @@ def test_nas_login_gate_and_unlock(settings):
         assert done["status"] == "done"
 
 
+class _RememberMounter(_FakeMounter):
+    """Fake mounter with the optional encrypted-credential capability."""
+
+    remember_supported = True
+
+    def __init__(self, required: bool = True, settings=None, saved=None):
+        super().__init__(required=required, settings=settings)
+        self.saved = dict(saved) if saved else None
+        self.auto_mounting = False
+        self.auto_mount_error = ""
+
+    @property
+    def remembered(self) -> bool:
+        return bool(self.saved)
+
+    def has_saved_credentials(self) -> bool:
+        return self.remembered
+
+    def save_credentials(self, username, password, domain="", vers=None) -> bool:
+        self.saved = {
+            "username": username,
+            "password": password,
+            "domain": domain,
+            "vers": vers,
+        }
+        return True
+
+    def clear_credentials(self) -> bool:
+        existed = bool(self.saved)
+        self.saved = None
+        return existed
+
+    def auto_mount(self):
+        if not self.saved:
+            return False, None
+        from subtitledock.nas import NasError
+
+        try:
+            self.mount(
+                self.saved["username"],
+                self.saved["password"],
+                self.saved.get("domain", ""),
+                self.saved.get("vers"),
+            )
+            self.auto_mount_error = ""
+            return True, None
+        except NasError as exc:
+            self.auto_mount_error = str(exc)
+            return False, self.auto_mount_error
+
+
+def test_nas_remember_and_forget_credentials(settings):
+    settings.ensure_dirs()
+    settings.nas_unc = "//192.168.1.10/share/--NOT YET"
+    (settings.inbox_dir / "sample.mp4").write_bytes(b"x")
+    mounter = _RememberMounter(settings=settings)
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager, mounter=mounter)
+    with TestClient(app) as client:
+        status = client.get("/api/nas/status").json()
+        assert status["remember_supported"] is True
+        assert status["remembered"] is False
+
+        ok = client.post(
+            "/api/nas/mount",
+            json={
+                "username": "alice",
+                "password": "good",
+                "domain": "WORKGROUP",
+                "vers": "2.1",
+                "remember": True,
+            },
+        )
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["mounted"] is True
+        assert ok.json()["remembered"] is True
+        assert mounter.saved == {
+            "username": "alice",
+            "password": "good",
+            "domain": "WORKGROUP",
+            "vers": "2.1",
+        }
+        assert client.get("/api/nas/status").json()["remembered"] is True
+
+        forgot = client.post("/api/nas/forget")
+        assert forgot.status_code == 200, forgot.text
+        assert forgot.json() == {"cleared": True, "remembered": False}
+        assert mounter.saved is None
+        assert client.get("/api/nas/status").json()["remembered"] is False
+
+    # Logging in with the checkbox unchecked clears a previously saved password.
+    fresh = _RememberMounter(settings=settings)
+    manager2 = JobManager(settings, runner=_runner)
+    app2 = create_app(settings=settings, manager=manager2, mounter=fresh)
+    with TestClient(app2) as client:
+        fresh.saved = {
+            "username": "old",
+            "password": "good",
+            "domain": "",
+            "vers": "3.0",
+        }
+        ok = client.post(
+            "/api/nas/mount",
+            json={"username": "alice", "password": "good", "remember": False},
+        )
+        assert ok.status_code == 200, ok.text
+        assert fresh.saved is None
+
+
+def test_nas_rejects_remember_when_unsupported(settings):
+    settings.ensure_dirs()
+    settings.nas_unc = "//192.168.1.10/share/--NOT YET"
+    mounter = _FakeMounter(settings=settings)
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager, mounter=mounter)
+    with TestClient(app) as client:
+        refused = client.post(
+            "/api/nas/mount",
+            json={"username": "alice", "password": "good", "remember": True},
+        )
+        assert refused.status_code == 400
+        assert client.get("/api/nas/status").json()["remembered"] is False
+
+
+def test_nas_auto_mounts_saved_credentials_on_startup(settings):
+    settings.ensure_dirs()
+    settings.nas_unc = "//192.168.1.10/share/--NOT YET"
+    mounter = _RememberMounter(
+        settings=settings,
+        saved={
+            "username": "alice",
+            "password": "good",
+            "domain": "WORKGROUP",
+            "vers": "3.0",
+        },
+    )
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager, mounter=mounter)
+    with TestClient(app) as client:
+        status = None
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            status = client.get("/api/nas/status").json()
+            if status["mounted"] and manager.nas_ready:
+                break
+            time.sleep(0.02)
+        assert status is not None and status["mounted"] is True
+        assert status["remembered"] is True
+        assert status["auto_mount_error"] == ""
+        assert manager.nas_ready is True
+        assert mounter.calls[-1] == ("alice", "good", "WORKGROUP", "3.0")
+        assert client.get("/api/jobs").status_code == 200
+
+
 def test_nas_not_configured_has_no_login_gate(settings):
     settings.ensure_dirs()
     settings.nas_unc = ""
@@ -727,6 +881,14 @@ def test_nas_not_configured_has_no_login_gate(settings):
             "vers": "",
             "inbox_relative": "",
             "inbox_exists": True,
+            "remember_supported": False,
+            "remembered": False,
+            "auto_mounting": False,
+            "auto_mount_error": "",
+        }
+        assert client.post("/api/nas/forget").json() == {
+            "cleared": False,
+            "remembered": False,
         }
         assert manager.nas_ready is True
         assert client.get("/api/jobs").status_code == 200
@@ -832,6 +994,14 @@ def test_nas_not_configured_has_no_login_gate(settings):
             "vers": "",
             "inbox_relative": "",
             "inbox_exists": True,
+            "remember_supported": False,
+            "remembered": False,
+            "auto_mounting": False,
+            "auto_mount_error": "",
+        }
+        assert client.post("/api/nas/forget").json() == {
+            "cleared": False,
+            "remembered": False,
         }
         assert manager.nas_ready is True
         assert client.get("/api/jobs").status_code == 200

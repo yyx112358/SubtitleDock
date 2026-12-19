@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     inbox_mode: str = "auto"
     nas_unc: str = ""
     nas_vers: str = "3.0"
+    # Optional passphrase enabling "remember NAS password". When set, saved
+    # credentials are encrypted with a key derived from this value and the key
+    # stays outside the data volume. Leave empty to auto-generate a key file
+    # inside the data directory (weaker: anyone with the whole volume can
+    # decrypt) or to disable remembering by leaving the checkbox unchecked.
+    nas_cred_key: str = ""
 
     @field_validator("inbox_mode")
     @classmethod

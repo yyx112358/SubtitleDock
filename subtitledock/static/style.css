@@ -1470,6 +1470,75 @@ body.nas-locked { overflow: hidden; }
   border-radius: 10px;
 }
 
+.nas-remember {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 7px;
+  font-size: 13px;
+  color: #374151;
+  cursor: pointer;
+}
+
+.nas-remember input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--primary);
+}
+
+.nas-remember input:disabled {
+  cursor: not-allowed;
+}
+
+.nas-remember:has(input:disabled) {
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.nas-remember-hint {
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.nas-auto-status {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border: 1px solid #bfdbfe;
+  border-radius: 10px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.nas-auto-status.error {
+  border-color: #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.nas-forget {
+  display: inline-block;
+  margin: 0 0 12px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--primary-dark);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.nas-forget:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .nas-error {
   margin: 0 0 12px;
   padding: 9px 11px;

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ import pytest
 from subtitledock import nas
 from subtitledock.config import Settings
 from subtitledock.nas import NasError, NasMounter, friendly_mount_error
+from subtitledock.nas_credentials import NasCredentialError
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -186,3 +188,104 @@ def test_inbox_mode_controls_whether_nas_is_required(tmp_path):
             llm_api_key="test-key",
             inbox_mode="bogus",
         )
+
+
+def test_remembered_credentials_are_encrypted_at_rest(tmp_path):
+    settings = _settings(tmp_path)
+    settings.nas_cred_key = "master-passphrase-123456"
+    mounter = NasMounter(settings, cred_dir=tmp_path / "shm")
+    assert mounter.remember_supported is True
+    assert mounter.remembered is False
+
+    assert mounter.save_credentials("alice", "p@ss 汉 字", "WORKGROUP", "2.1") is True
+    cred_file = settings.data_dir / "nas_credentials.enc"
+    assert cred_file.is_file()
+    raw = cred_file.read_text(encoding="utf-8")
+    assert "p@ss" not in raw and "alice" not in raw and "WORKGROUP" not in raw
+    if os.name == "posix":
+        assert stat.S_IMODE(cred_file.stat().st_mode) == 0o600
+    # An explicit NAS_CRED_KEY means no generated key file is created.
+    assert not (settings.data_dir / "nas_cred_key").exists()
+    assert mounter.remembered is True
+    assert mounter.load_credentials() == {
+        "username": "alice",
+        "password": "p@ss 汉 字",
+        "domain": "WORKGROUP",
+        "vers": "2.1",
+    }
+
+    # A different master key cannot decrypt the stored blob.
+    other = NasMounter(
+        settings.model_copy(update={"nas_cred_key": "different-master-key"}),
+        cred_dir=tmp_path / "shm",
+    )
+    with pytest.raises(NasCredentialError):
+        other.load_credentials()
+
+    # Tampering with the stored token is detected.
+    document = json.loads(raw)
+    document["tag"] = ("A" if document["tag"][0] != "A" else "B") + document["tag"][1:]
+    cred_file.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(NasCredentialError):
+        mounter.load_credentials()
+
+    assert mounter.clear_credentials() is True
+    assert mounter.remembered is False
+    assert not cred_file.exists()
+
+
+def test_generated_key_file_supports_auto_mount(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    settings.ensure_dirs()
+    mounter = NasMounter(settings, cred_dir=tmp_path / "shm")
+    assert mounter.save_credentials("alice", "good", "", "3.0") is True
+    key_file = settings.data_dir / "nas_cred_key"
+    assert key_file.is_file()
+    if os.name == "posix":
+        assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+    # A fresh mounter (simulating a container restart) can decrypt the blob.
+    reloaded = NasMounter(settings, cred_dir=tmp_path / "shm")
+    assert reloaded.load_credentials()["password"] == "good"
+
+    calls = []
+
+    def fake_mount(username, password, domain="", vers=None):
+        calls.append((username, password, domain, vers))
+
+    monkeypatch.setattr(mounter, "mount", fake_mount)
+    ok, error = mounter.auto_mount()
+    assert ok is True and error is None
+    assert calls == [("alice", "good", "", "3.0")]
+    assert mounter.auto_mounting is False
+    assert mounter.auto_mount_error == ""
+
+    def failing_mount(username, password, domain="", vers=None):
+        raise NasError("用户名或密码错误，或该账号没有访问该共享的权限。")
+
+    monkeypatch.setattr(mounter, "mount", failing_mount)
+    ok, error = mounter.auto_mount()
+    assert ok is False
+    assert error and "用户名或密码错误" in error
+    assert "good" not in error
+    assert "good" not in mounter.auto_mount_error
+    assert mounter.auto_mounting is False
+
+    # Clearing also removes the generated key file when no env key is configured.
+    assert mounter.clear_credentials() is True
+    assert not key_file.exists()
+
+
+def test_saved_credentials_are_bound_to_current_share(tmp_path):
+    settings = _settings(tmp_path)
+    settings.nas_cred_key = "master-passphrase-123456"
+    mounter = NasMounter(settings, cred_dir=tmp_path / "shm")
+    assert mounter.save_credentials("alice", "good") is True
+    changed = NasMounter(
+        settings.model_copy(update={"nas_unc": "//192.168.1.10/other-share/videos"}),
+        cred_dir=tmp_path / "shm",
+    )
+    with pytest.raises(NasCredentialError):
+        changed.load_credentials()
+    ok, error = changed.auto_mount()
+    assert ok is False
+    assert error and "共享路径已变更" in error

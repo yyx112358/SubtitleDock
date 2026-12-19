@@ -19,7 +19,8 @@
 
 - 服务默认只监听 `127.0.0.1:18000`，且**没有内置用户鉴权**；不要直接暴露到公网。局域网访问请放在带认证的反向代理之后。
 - `.env` 中包含 `LLM_API_KEY`，已被 `.gitignore` 忽略；不要提交或分享。
-- NAS 密码不落盘：登录页只在当次请求内存中使用，通过 `/dev/shm` 临时文件执行 `mount.cifs` 后立即删除。建议为 SubtitleDock 使用只对目标目录有读写权限的专用 NAS 账号。
+- NAS 密码默认不落盘：登录页只在当次请求内存中使用，通过 `/dev/shm` 临时文件执行 `mount.cifs` 后立即删除。建议为 SubtitleDock 使用只对目标目录有读写权限的专用 NAS 账号。
+- 可选“加密记住密码”（登录页显式勾选）：凭据使用 `scrypt` 派生加密/MAC 密钥、HMAC-SHA256 计数器流与认证标签（Encrypt-then-MAC）加密后保存为 `data/nas_credentials.enc`（权限 0600），不含明文；错误密钥或篡改会被拒绝；内容绑定当前 `NAS_UNC`。默认密钥来自 `.env` 的 `NAS_CRED_KEY`（密钥不进入数据卷，推荐设置足够长的随机口令）；未设置时首次保存会在数据卷生成 `data/nas_cred_key`（0600），此时拥有整个数据卷的人仍可解密，仅用于避免凭据明文落入数据库/日志/误拷贝。取消勾选并登录、点击“忘记已保存的密码”或删除这两个文件可清除。请勿把 `.env`（含 `LLM_API_KEY`、`NAS_CRED_KEY`）或整个 `data` 目录分享给不可信的人。
 - 启用 `NAS_UNC` 时容器需要 `privileged: true` 以执行内核挂载；不使用 NAS 时请使用 `INBOX_MODE=local`，并考虑移除 privileges 与 SMB 相关配置。
 - 浏览器上传文件上限由 `MAX_UPLOAD_MB` 控制；不要将其暴露给不可信用户。
 - 提交 Issue 或日志前，请删除 API Key、NAS 路径/账号、输出目录中的个人文件名等敏感信息。

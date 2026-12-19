@@ -1,9 +1,13 @@
 """On-demand SMB/CIFS mount of the NAS inbox.
 
-The NAS username and password are submitted from the login page. They are
-written to a temporary file on tmpfs (``/dev/shm``) only for the duration of
-the ``mount`` call and removed immediately afterwards. Credentials are never
-written to the database, environment, logs or the host filesystem.
+The NAS username and password are submitted from the login page. By default
+they are written to a temporary file on tmpfs (``/dev/shm``) only for the
+duration of the ``mount`` call and removed immediately afterwards.
+
+Optionally (explicit checkbox on the login page) the credentials may be saved
+encrypted at rest under the data directory so the container can auto-mount on
+the next start. The encrypted blob never appears in the database, environment,
+logs or the NAS credentials temp file.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ from pathlib import Path
 
 from .config import Settings
 from .errors import SubtitleDockError
+from .nas_credentials import NasCredentialError, decrypt_bytes, encrypt_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +104,25 @@ def friendly_mount_error(stderr: str) -> str:
     return f"挂载 NAS 失败：{detail}" if detail else "挂载 NAS 失败，请检查配置后重试。"
 
 
+def _write_private_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.tmp-{secrets.token_hex(6)}")
+    try:
+        fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, text.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temp, path)
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 class NasMounter:
     """Mount the configured SMB share at the inbox directory on demand."""
 
@@ -122,6 +146,11 @@ class NasMounter:
         )
         self._lock = threading.Lock()
         self._subpath = self._load_selected_subpath()
+        self._cred_path = self._state_path.with_name("nas_credentials.enc")
+        self._cred_key_path = self._state_path.with_name("nas_cred_key")
+        self._auto_lock = threading.Lock()
+        self._auto_attempting = False
+        self._auto_error: str | None = None
 
     @property
     def required(self) -> bool:
@@ -150,6 +179,174 @@ class NasMounter:
     @property
     def vers(self) -> str:
         return (self.settings.nas_vers or "3.0").strip()
+
+    @property
+    def remember_supported(self) -> bool:
+        return bool(self.required)
+
+    @property
+    def remembered(self) -> bool:
+        return bool(self.required and self._cred_path.is_file())
+
+    @property
+    def auto_mounting(self) -> bool:
+        with self._auto_lock:
+            return self._auto_attempting
+
+    @property
+    def auto_mount_error(self) -> str:
+        with self._auto_lock:
+            return self._auto_error or ""
+
+    def has_saved_credentials(self) -> bool:
+        return self.remembered
+
+    def _master_key(self, *, create: bool) -> str:
+        configured = (self.settings.nas_cred_key or "").strip()
+        if configured:
+            return configured
+        path = self._cred_key_path
+        if path.is_file():
+            try:
+                existing = path.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise NasCredentialError("无法读取 NAS 凭据密钥文件") from exc
+            if existing:
+                return existing
+            if not create:
+                raise NasCredentialError("NAS 凭据密钥文件为空")
+        if not create:
+            raise NasCredentialError("找不到 NAS 凭据密钥（请在 .env 设置 NAS_CRED_KEY）")
+        key = secrets.token_urlsafe(32)
+        try:
+            _write_private_text(path, key + "\n")
+        except OSError as exc:
+            raise NasCredentialError("无法写入 NAS 凭据密钥文件") from exc
+        return key
+
+    def save_credentials(
+        self,
+        username: str,
+        password: str,
+        domain: str = "",
+        vers: str | None = None,
+    ) -> bool:
+        """Encrypt and persist credentials for auto-mount on the next start."""
+        if not self.required:
+            return False
+        payload = json.dumps(
+            {
+                "unc": self.unc,
+                "username": username,
+                "password": password,
+                "domain": domain or "",
+                "vers": (vers or self.vers).strip(),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            key = self._master_key(create=True)
+            token = encrypt_bytes(key, payload)
+            _write_private_text(self._cred_path, token + "\n")
+        except (NasCredentialError, OSError) as exc:
+            logger.warning("cannot save encrypted NAS credentials: %s", exc)
+            return False
+        with self._auto_lock:
+            self._auto_error = None
+        return True
+
+    def load_credentials(self) -> dict[str, str]:
+        if not self.required:
+            raise NasCredentialError("未启用 NAS 模式")
+        if not self._cred_path.is_file():
+            raise NasCredentialError("没有已保存的 NAS 凭据")
+        try:
+            token = self._cred_path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise NasCredentialError("无法读取已保存的 NAS 凭据") from exc
+        key = self._master_key(create=False)
+        try:
+            raw = decrypt_bytes(key, token)
+        except NasCredentialError as exc:
+            raise NasCredentialError(
+                f"无法解密已保存的 NAS 凭据：{exc}（NAS_CRED_KEY 可能已更改）"
+            ) from exc
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise NasCredentialError("已保存的 NAS 凭据格式无效") from exc
+        if not isinstance(data, dict):
+            raise NasCredentialError("已保存的 NAS 凭据格式无效")
+        username = data.get("username")
+        password = data.get("password")
+        domain = data.get("domain") or ""
+        vers = data.get("vers") or self.vers
+        if (
+            not isinstance(username, str)
+            or not username
+            or not isinstance(password, str)
+            or not password
+            or not isinstance(domain, str)
+            or not isinstance(vers, str)
+        ):
+            raise NasCredentialError("已保存的 NAS 凭据格式无效")
+        if data.get("unc") != self.unc:
+            raise NasCredentialError("NAS 共享路径已变更，需要重新登录")
+        return {
+            "username": username,
+            "password": password,
+            "domain": domain,
+            "vers": vers,
+        }
+
+    def clear_credentials(self) -> bool:
+        cleared = False
+        try:
+            if self._cred_path.exists():
+                self._cred_path.unlink()
+                cleared = True
+            if (
+                not (self.settings.nas_cred_key or "").strip()
+                and self._cred_key_path.exists()
+            ):
+                self._cred_key_path.unlink()
+        except OSError as exc:
+            logger.warning("cannot delete saved NAS credentials: %s", exc)
+            raise NasError("无法删除已保存的 NAS 凭据，请检查数据目录权限。") from exc
+        with self._auto_lock:
+            self._auto_error = None
+        return cleared
+
+    def auto_mount(self) -> tuple[bool, str | None]:
+        """Try mounting with saved encrypted credentials (call in a thread)."""
+        if not self.remembered:
+            return False, None
+        with self._auto_lock:
+            self._auto_attempting = True
+            self._auto_error = None
+        error: str | None = None
+        ok = False
+        try:
+            creds = self.load_credentials()
+            self.mount(
+                creds["username"],
+                creds["password"],
+                creds.get("domain", ""),
+                creds.get("vers"),
+            )
+            ok = True
+        except (NasCredentialError, NasError) as exc:
+            error = str(exc)
+            logger.warning("NAS auto-mount failed: %s", error)
+        except Exception as exc:  # noqa: BLE001 - background thread must not die noisily
+            error = "自动挂载 NAS 失败，请重新登录"
+            logger.error("unexpected NAS auto-mount error: %s", type(exc).__name__)
+        finally:
+            with self._auto_lock:
+                self._auto_attempting = False
+                self._auto_error = error
+        return ok, error
 
     def _load_selected_subpath(self) -> str:
         """Load the persisted inbox subfolder (never credentials)."""
@@ -273,6 +470,8 @@ class NasMounter:
                 raise NasError(message)
             if not self.mounted():
                 raise NasError("挂载命令已执行，但未检测到 cifs 挂载。")
+            with self._auto_lock:
+                self._auto_error = None
             logger.info("NAS mounted at %s (vers=%s)", self._mountpoint, smb_vers)
 
     def _write_credentials(self, username: str, password: str, domain: str) -> Path:

@@ -6,6 +6,7 @@
 
 ### Added
 
+- 可选“加密记住 NAS 密码”：登录页勾选后凭据以 `scrypt` 派生密钥 + HMAC-SHA256 流/Encrypt-then-MAC 认证加密保存到 `data/nas_credentials.enc`（0600），容器重启后台自动挂载并解锁任务（不阻塞启动/健康检查）；`NAS_CRED_KEY` 可提供独立于数据卷的主口令，留空时使用自动生成的 `data/nas_cred_key`；新增 `POST /api/nas/forget` 与登录页“忘记已保存的密码”按钮，取消勾选并登录也会清除；状态接口增加 `remember_supported`、`remembered`、`auto_mounting`、`auto_mount_error`。
 - 收件箱时长改为渐进式探测：`GET /api/inbox` 立即返回文件列表（仅带已缓存时长与 `duration_pending` 标记），新增 `GET /api/inbox/duration?name=...` 由前端以 3 路并发逐文件探测并原地更新各行；切换 NAS 文件夹/刷新时中止旧探测队列，不再让数百个 SMB 视频的 `ffprobe` 阻塞首屏。
 - 任务卡片“打开视频”：点击在新标签页内联播放/打开视频，新增 `GET /api/jobs/{id}/video`（支持 `Range` 分段请求，优先视频产物、否则源视频；`JobOut.video_url`），浏览器上传的“仅字幕”任务在临时上传副本清理后不显示该按钮（容器内的 Linux 服务无法直接拉起 Windows 资源管理器，因此未实现“打开所在文件夹”）。
 - 任务卡片“跳过任务”：排队中/运行中的任务可点击“跳过”，任务变为 `skipped` 终态并立即移出队列（运行中任务协作式中止）；对应视频回到本地视频文件夹列表并显示“已跳过”徽标，可直接重新处理；新增 `POST /api/jobs/{id}/skip`、`POST /api/jobs/clear-skipped` 与“清空已跳过”按钮，NAS 锁定期间跳过/清空接口仍可用。

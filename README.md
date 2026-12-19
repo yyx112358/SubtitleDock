@@ -22,7 +22,7 @@
   2. `mp4`：在任务输出目录生成带软字幕的新 MP4；
   3. `replace`：**内嵌字幕并原子替换原视频**；失败或容器不支持时自动回退为外挂 SRT，原视频不受影响。
 - **可靠的替换原文件**：本地封装 → ffprobe 校验 → 顺序复制到同目录隐藏暂存 → 大小 + SHA-256 + 流信息校验 → 原子重命名；替换前检查剩余空间，失败/取消会清理暂存。
-- **NAS 登录页挂载 + 文件夹选择**：通过 SMB/CIFS 在容器内挂载共享根目录；登录后在收件箱卡片可逐级浏览并选择要处理的 NAS 文件夹（选择结果保存在本地 `data/nas_state.json`，只含路径），密码只在内存中用于当次挂载，不写入数据库、`.env`、Docker 配置、日志或宿主机文件。
+- **NAS 登录页挂载 + 文件夹选择**：通过 SMB/CIFS 在容器内挂载共享根目录；登录后在收件箱卡片可逐级浏览并选择要处理的 NAS 文件夹（选择结果保存在本地 `data/nas_state.json`，只含路径），密码默认只在内存中用于当次挂载，不写入数据库、`.env`、Docker 配置、日志或宿主机文件。登录页可选勾选“加密记住密码”：凭据经认证加密保存到数据卷并在下次启动自动后台挂载（可用 `.env` 的 `NAS_CRED_KEY` 提供独立密钥，或使用数据卷内自动生成的密钥）。
 - **批量与去重**：递归扫描文件夹提交视频；默认跳过已成功处理且文件/参数未变化的视频，可强制重跑。
 - **持久化队列与续跑**：SQLite 保存任务、进度、Token 与输出；容器重启后自动重新入队并从 ASR/翻译检查点继续。
 - **并发可控**：多个任务可同时存在，但提取音频、语音识别、翻译、字幕封装四个重阶段各自同一时间只执行一个任务；GPU 推理全局串行。
@@ -133,7 +133,7 @@ scripts\start.cmd --inbox local --inbox-path D:/Videos
 scripts\start.cmd --inbox nas
 ```
 
-#### NAS 登录页（不保存密码）
+#### NAS 登录页（默认不保存密码，可选加密记住密码）
 
 在 `.env` 中只填写路径和协议版本，**不要写账号密码**：
 
@@ -148,7 +148,9 @@ NAS_VERS=3.0
 2. 后端把凭据写入 `/dev/shm` 的 `0600` 临时文件（内存盘，不落盘）；
 3. 执行 `mount -t cifs` 把共享根（`//主机/共享名`）挂载到 `/inbox`；
 4. 立即删除临时文件；密码只在该请求内存中存在，不进入数据库、日志、环境变量或宿主机文件；
-5. 挂载成功后唤醒任务 worker 并进入主界面；收件箱卡片顶部显示当前文件夹，点击“选择文件夹”可逐级浏览共享内目录并切换收件箱（默认使用 `NAS_UNC` 中共享名后的子路径，选择结果保存在 `data/nas_state.json`）；容器重启后需要重新登录一次，刷新页面不需要。
+5. 挂载成功后唤醒任务 worker 并进入主界面；收件箱卡片顶部显示当前文件夹，点击“选择文件夹”可逐级浏览共享内目录并切换收件箱（默认使用 `NAS_UNC` 中共享名后的子路径，选择结果保存在 `data/nas_state.json`）；默认容器重启后需要重新登录一次，刷新页面不需要。
+
+**可选：加密记住密码。** 勾选登录页“加密记住密码（下次启动自动挂载）”后，凭据会以 `scrypt` 派生密钥 + 认证加密保存到 `data/nas_credentials.enc`（0600），容器重启时后台自动挂载并解锁任务队列（不阻塞健康检查；失败会留在登录页显示原因）。推荐在 `.env` 设置独立的 `NAS_CRED_KEY`（如用 `openssl rand -base64 32` 生成的随机口令，改完需重建/重启容器）：密钥不进入数据卷；若留空，首次保存会自动生成 `data/nas_cred_key`（0600），此时仅防凭据明文泄露，拥有整个数据卷的人仍可解密。取消勾选并登录、点击登录页“忘记已保存的密码”或删除上述文件即可清除已保存凭据。`NAS_UNC` 变更后不会误用旧凭据。
 
 挂载失败会停留在登录页并显示原因（密码错误、SMB 版本不支持等）。建议在 NAS 上创建仅对该共享有读写权限的专用账号。若 `NAS_UNC` 中的共享名不正确或账号无权访问该共享根，挂载会失败；请确保该账号对 `//主机/共享名` 至少有读取权限。
 
@@ -280,6 +282,7 @@ Linux 可直接调用 API 或使用 `docker compose exec` 运行 CLI。
 | `INBOX_HOST_PATH` | `./inbox` | 本机视频目录，映射到容器 `/inbox` |
 | `NAS_UNC` | 空 | SMB 路径，如 `//192.168.1.10/share/videos`；共享根 `//192.168.1.10/share` 挂载到 `/inbox`，默认收件箱子路径为 `videos`，可在网页“选择文件夹”切换 |
 | `NAS_VERS` | `3.0` | SMB 协议版本，可尝试 `2.1` / `3.1.1` |
+| `NAS_CRED_KEY` | 空 | 可选主口令：启用后登录页“加密记住密码”以它派生密钥加密凭据（密钥不写入数据卷）；留空时使用数据卷内自动生成的 `data/nas_cred_key` |
 | `LLM_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容接口地址 |
 | `LLM_API_KEY` | 空 | API Key；本地 LLM 可留空 |
 | `LLM_MODEL` | `deepseek-flash` | 翻译模型 |
@@ -350,8 +353,9 @@ node --check subtitledock/static/app.js
 | `GET` | `/api/health` | 健康检查、ASR/LLM 配置摘要 |
 | `GET` | `/api/preferences` | 读取当前浏览器的默认选项备份（无 Cookie 时分配新的浏览器标识） |
 | `PUT` | `/api/preferences` | 保存当前浏览器的默认选项备份（上限 64 KiB，仅作为 `localStorage` 的兜底） |
-| `GET` | `/api/nas/status` | NAS 是否需要登录、是否已挂载、当前收件箱子路径 |
-| `POST` | `/api/nas/mount` | 提交 NAS 用户名/密码并挂载共享根（密码不回显） |
+| `GET` | `/api/nas/status` | NAS 是否需要登录、是否已挂载、当前收件箱子路径，以及 `remember_supported` / `remembered` / `auto_mounting` / `auto_mount_error` |
+| `POST` | `/api/nas/mount` | 提交 NAS 用户名/密码并挂载共享根（密码不回显；可选 `remember: true/false` 加密保存或清除密码） |
+| `POST` | `/api/nas/forget` | 删除已加密保存的 NAS 凭据 |
 | `GET` | `/api/nas/dirs?path=` | 列出共享内子文件夹（供网页选择收件箱） |
 | `POST` | `/api/nas/inbox` | 选择并保存共享内的收件箱子路径（不涉及凭据） |
 | `GET` | `/api/inbox` | 立即列出当前收件箱视频（大小、修改时间、已缓存时长、`duration_pending`、`skipped` 标记；隐藏排队/运行中任务及已完成且结果仍有效的视频） |
@@ -396,7 +400,7 @@ node --check subtitledock/static/app.js
 
 - 只把字幕文本发送给翻译服务；视频和音频在本地处理。
 - `.env` 已被 `.gitignore` 忽略；请勿提交 API Key。
-- NAS 密码不落盘：登录页提交后仅用于本次 `mount.cifs`，通过 `/dev/shm` 临时文件传递并立即删除。
+- NAS 密码默认不落盘：登录页提交后仅用于本次 `mount.cifs`，通过 `/dev/shm` 临时文件传递并立即删除；可选“加密记住密码”使用认证加密保存到 `data/nas_credentials.enc`（密钥来自 `NAS_CRED_KEY` 或数据卷内自动生成的 `data/nas_cred_key`，详见 SECURITY.md）。
 - `NAS_UNC` 启用时容器需要 `privileged: true`（仅用于内核挂载）；如不需要 NAS，可将 `INBOX_MODE=local` 并移除 privileges。
 - 本项目按 MIT 许可证提供，不附带任何担保；请自行评估数据备份与访问控制。
 

@@ -343,10 +343,17 @@
           </label>
         </div>
       </details>
+      <label class="nas-remember" id="nasRememberWrap">
+        <input id="nasRemember" type="checkbox">
+        <span>加密记住密码（下次启动自动挂载）</span>
+      </label>
+      <p class="nas-remember-hint" id="nasRememberHint"></p>
+      <p class="nas-auto-status hidden" id="nasAutoStatus" role="status"></p>
+      <button type="button" class="nas-forget hidden" id="nasForgetBtn">忘记已保存的密码</button>
       <p class="nas-error hidden" id="nasLoginError" role="alert"></p>
       <button type="submit" class="primary nas-submit" id="nasLoginBtn">挂载 NAS 并进入</button>
       <p class="nas-privacy">
-        用户名和密码仅用于本次在容器内挂载共享，不会写入数据库、Docker 配置或宿主机文件；容器重启后需重新输入。
+        默认仅用于本次在容器内挂载共享，不写入数据库或日志。勾选“加密记住密码”后，凭据会加密保存在数据卷并在下次启动自动挂载；取消勾选并登录或点击“忘记已保存的密码”可清除。
       </p>
     </form>
   </div>

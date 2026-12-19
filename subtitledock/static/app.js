@@ -126,6 +126,7 @@ let inboxLoading = false;
 let inboxReloadPending = false;
 let inboxGeneration = 0;
 let inboxProbeAbort = null;
+let nasStatusPollTimer = null;
 const inboxRows = new Map();
 const INBOX_PROBE_CONCURRENCY = 3;
 const lyricHistory = new Map();
@@ -2217,6 +2218,69 @@ async function refreshNasInfo() {
   }
 }
 
+function applyNasRememberUi(info, resetChoice) {
+  const remember = $("#nasRemember");
+  const hint = $("#nasRememberHint");
+  const auto = $("#nasAutoStatus");
+  const forget = $("#nasForgetBtn");
+  if (!remember) return;
+  const supported = Boolean(info && info.required && info.remember_supported);
+  const remembered = Boolean(info && info.required && info.remembered);
+  remember.disabled = !supported;
+  if (resetChoice) remember.checked = supported && remembered;
+  if (hint) {
+    hint.textContent = supported
+      ? "密码会加密保存在数据卷；取消勾选并登录，或点击“忘记已保存的密码”可清除。"
+      : "如需下次自动挂载，请在 .env 配置 NAS_CRED_KEY 后重启容器。";
+  }
+  if (forget) forget.classList.toggle("hidden", !(supported && remembered));
+  if (auto) {
+    if (info && info.required && info.auto_mounting) {
+      auto.textContent = "正在使用已保存的凭据自动挂载 NAS…";
+      auto.classList.remove("hidden", "error");
+    } else if (info && info.required && info.auto_mount_error && !info.mounted) {
+      auto.textContent = `自动挂载失败：${info.auto_mount_error}`;
+      auto.classList.remove("hidden");
+      auto.classList.add("error");
+    } else {
+      auto.classList.add("hidden");
+      auto.classList.remove("error");
+    }
+  }
+}
+
+function stopNasPolling() {
+  if (nasStatusPollTimer) {
+    clearInterval(nasStatusPollTimer);
+    nasStatusPollTimer = null;
+  }
+}
+
+function startNasPolling() {
+  if (nasStatusPollTimer) return;
+  nasStatusPollTimer = setInterval(async () => {
+    if (!nasLocked) {
+      stopNasPolling();
+      return;
+    }
+    try {
+      const info = await fetchNasStatus();
+      if (!info || !info.required) return;
+      nasInfo = Object.assign({}, nasInfo || {}, info);
+      if (info.mounted) {
+        stopNasPolling();
+        hideNasLogin();
+        showToast("已使用保存的凭据自动挂载 NAS", "success");
+        await startApp();
+      } else {
+        applyNasRememberUi(nasInfo, false);
+      }
+    } catch (err) {
+      /* keep polling while the backend is temporarily unreachable */
+    }
+  }, 1500);
+}
+
 async function loadNasFolder(path) {
   const list = $("#nasFolderList");
   const status = $("#nasFolderStatus");
@@ -2538,6 +2602,8 @@ function showNasLogin(info) {
   const vers = $("#nasVers");
   if (vers && !vers.value) vers.value = info.vers || "3.0";
   renderNasFolder();
+  applyNasRememberUi(info, true);
+  startNasPolling();
   document.body.classList.remove("nas-checking");
   document.body.classList.add("nas-locked");
   overlay.classList.remove("hidden");
@@ -2551,6 +2617,7 @@ function showNasLogin(info) {
 
 function hideNasLogin() {
   nasLocked = false;
+  stopNasPolling();
   $("#nasLogin").classList.add("hidden");
   document.body.classList.remove("nas-locked", "nas-checking");
   $("#nasLoginError").classList.add("hidden");
@@ -2562,6 +2629,8 @@ async function handleNasLogin(event) {
   const password = $("#nasPassword").value;
   const domain = ($("#nasDomain")?.value || "").trim();
   const vers = ($("#nasVers")?.value || "").trim();
+  const rememberBox = $("#nasRemember");
+  const remember = Boolean(rememberBox && !rememberBox.disabled && rememberBox.checked);
   const errorBox = $("#nasLoginError");
   const button = $("#nasLoginBtn");
   errorBox.classList.add("hidden");
@@ -2578,14 +2647,21 @@ async function handleNasLogin(event) {
     const data = await apiFetch("/api/nas/mount", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, password, domain, vers }),
+      body: JSON.stringify({ username, password, domain, vers, remember }),
     });
     if (!data || !data.mounted) throw new Error("挂载未完成");
     $("#nasPassword").value = "";
     nasInfo = Object.assign({}, nasInfo || {}, data, { required: true, mounted: true });
     hideNasLogin();
     await refreshNasInfo();
-    showToast("NAS 挂载成功", "success");
+    if (remember) {
+      showToast(
+        nasInfo.remembered ? "NAS 挂载成功，已加密保存密码" : "NAS 挂载成功，但未能保存密码",
+        nasInfo.remembered ? "success" : "error"
+      );
+    } else {
+      showToast("NAS 挂载成功", "success");
+    }
     await startApp();
   } catch (err) {
     errorBox.textContent = err.message || "挂载 NAS 失败";
@@ -2595,6 +2671,24 @@ async function handleNasLogin(event) {
   } finally {
     button.disabled = false;
     button.textContent = oldText;
+  }
+}
+
+async function forgetNasCredentials() {
+  const button = $("#nasForgetBtn");
+  if (button) button.disabled = true;
+  try {
+    const data = await apiFetch("/api/nas/forget", { method: "POST" });
+    if (nasInfo) nasInfo.remembered = Boolean(data && data.remembered);
+    applyNasRememberUi(nasInfo, true);
+    showToast(
+      data && data.cleared ? "已删除已保存的 NAS 密码" : "没有已保存的 NAS 密码",
+      "success"
+    );
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    if (button) button.disabled = false;
   }
 }
 
@@ -2626,6 +2720,7 @@ async function init() {
   initPreviewWindow();
   initEditJobDialog();
   $("#nasLoginForm").addEventListener("submit", handleNasLogin);
+  $("#nasForgetBtn")?.addEventListener("click", forgetNasCredentials);
   $("#jobForm").addEventListener("submit", handleUpload);
   $("#inboxRefresh").addEventListener("click", loadInbox);
   $("#batchBtn").addEventListener("click", (event) => submitBatch(event.currentTarget));

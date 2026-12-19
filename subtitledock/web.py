@@ -181,8 +181,26 @@ def create_app(
     async def lifespan(_: FastAPI):
         settings.ensure_dirs()
         manager.start()
-        if mounter.required and mounter.mounted():
-            manager.mark_nas_ready()
+        if mounter.required:
+            if mounter.mounted():
+                manager.mark_nas_ready()
+            else:
+                auto_mount = getattr(mounter, "auto_mount", None)
+                has_saved = getattr(mounter, "has_saved_credentials", None)
+                if callable(auto_mount) and callable(has_saved) and has_saved():
+                    def run_auto_mount() -> None:
+                        ok = False
+                        try:
+                            ok, _ = auto_mount()
+                        except Exception:  # noqa: BLE001
+                            logger.exception("NAS auto-mount thread failed")
+                        if ok:
+                            manager.mark_nas_ready()
+
+                    # Never block startup/health checks on a slow or offline NAS.
+                    threading.Thread(
+                        target=run_auto_mount, name="nas-auto-mount", daemon=True
+                    ).start()
         try:
             yield
         finally:
@@ -244,7 +262,12 @@ def create_app(
             video_url=job_video_url(record),
         )
 
-    nas_open_paths = {"/api/health", "/api/nas/status", "/api/nas/mount"}
+    nas_open_paths = {
+        "/api/health",
+        "/api/nas/status",
+        "/api/nas/mount",
+        "/api/nas/forget",
+    }
     duration_cache: dict[str, tuple[int, float, float | None]] = {}
     duration_lock = threading.Lock()
 
@@ -421,6 +444,18 @@ def create_app(
             "vers": mounter.vers if required else "",
             "inbox_relative": mounter.selected_subpath if required else "",
             "inbox_exists": bool(inbox is not None and inbox.is_dir()) if required else True,
+            "remember_supported": bool(
+                required and getattr(mounter, "remember_supported", False)
+            ),
+            "remembered": bool(required and getattr(mounter, "remembered", False)),
+            "auto_mounting": bool(
+                required and getattr(mounter, "auto_mounting", False)
+            ),
+            "auto_mount_error": (
+                str(getattr(mounter, "auto_mount_error", "") or "")
+                if required
+                else ""
+            ),
         }
 
     @app.get("/api/nas/status")
@@ -454,12 +489,48 @@ def create_app(
             raise HTTPException(status_code=400, detail="请输入用户名和密码。")
         if not isinstance(domain, str) or (vers is not None and not isinstance(vers, str)):
             raise HTTPException(status_code=400, detail="参数格式无效。")
+        remember = payload.get("remember")
+        if remember is not None and not isinstance(remember, bool):
+            raise HTTPException(status_code=400, detail="参数格式无效。")
+        if remember is True and not getattr(mounter, "remember_supported", False):
+            raise HTTPException(
+                status_code=400, detail="当前配置不支持加密保存 NAS 密码。"
+            )
         try:
             mounter.mount(username, password, domain, vers or None)
         except NasError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if remember is True:
+            save_credentials = getattr(mounter, "save_credentials", None)
+            if not (
+                callable(save_credentials)
+                and save_credentials(username, password, domain, vers or None)
+            ):
+                logger.warning("NAS mounted but encrypted credentials were not saved")
+        elif remember is False:
+            clear_credentials = getattr(mounter, "clear_credentials", None)
+            if callable(clear_credentials):
+                try:
+                    clear_credentials()
+                except NasError as exc:
+                    logger.warning("saved NAS credentials were not cleared: %s", exc)
         manager.mark_nas_ready()
         return {"mounted": True, **nas_status_payload()}
+
+    @app.post("/api/nas/forget")
+    def nas_forget() -> dict:
+        """Delete the optional encrypted NAS credential saved for auto-mount."""
+        clear_credentials = getattr(mounter, "clear_credentials", None)
+        if not callable(clear_credentials):
+            return {"cleared": False, "remembered": False}
+        try:
+            cleared = bool(clear_credentials())
+        except NasError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "cleared": cleared,
+            "remembered": bool(getattr(mounter, "remembered", False)),
+        }
 
     @app.get("/api/nas/dirs")
     def nas_dirs(path: str = "") -> dict:
