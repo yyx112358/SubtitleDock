@@ -544,3 +544,31 @@ def test_retry_backoff_stops_immediately_on_cancel(settings):
         )
     assert attempts == 1
     assert time.monotonic() - started < 1.0
+
+
+def test_loopback_proxy_env_is_ignored_unless_explicit(settings, monkeypatch):
+    captured: list[dict] = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured.append(kwargs)
+
+    monkeypatch.setattr("subtitledock.translate.httpx.Client", FakeClient)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    translator = LLMTranslator(settings)
+    translator._make_client()
+    assert captured[-1].get("trust_env") is False
+    assert "proxy" not in captured[-1]
+
+    explicit = LLMTranslator(
+        settings.model_copy(update={"llm_proxy": "http://host.docker.internal:7890"})
+    )
+    explicit._make_client()
+    assert captured[-1]["proxy"] == "http://host.docker.internal:7890"
+    assert captured[-1]["trust_env"] is False
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://host.docker.internal:8888")
+    LLMTranslator(settings)._make_client()
+    assert "trust_env" not in captured[-1]
+    assert "proxy" not in captured[-1]

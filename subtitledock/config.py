@@ -91,6 +91,11 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_api_key: str = ""
     llm_model: str = "deepseek-flash"
+    # Optional explicit HTTP(S) proxy for LLM requests (for example
+    # http://host.docker.internal:7890). Leave empty to use environment
+    # proxies, except loopback proxies (127.0.0.1/localhost) which can never
+    # work from inside a container and are ignored.
+    llm_proxy: str = ""
     llm_timeout_s: float = Field(default=180.0, gt=0)
     llm_temperature: float = Field(default=0.2, ge=0, le=2)
     llm_batch_cues: int = Field(default=30, ge=1, le=100)

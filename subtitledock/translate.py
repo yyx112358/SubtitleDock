@@ -13,6 +13,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlparse
 
 import httpx
 
@@ -254,6 +255,41 @@ class LLMTranslator:
             self.settings.llm_timeout_s,
             connect=min(15.0, self.settings.llm_timeout_s),
         )
+        explicit = (self.settings.llm_proxy or "").strip()
+        if explicit:
+            return httpx.Client(
+                timeout=timeout,
+                transport=self._transport,
+                proxy=explicit,
+                trust_env=False,
+            )
+        # Docker Desktop may inject the host proxy URL as 127.0.0.1:7890 into
+        # the container; inside the container that loopback points at the
+        # container itself and every LLM call fails with Connection refused.
+        # Ignore loopback proxy variables and let the normal container egress
+        # (or an explicitly configured LLM_PROXY) handle requests.
+        loopback_seen = False
+        for key in (
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ):
+            value = (os.environ.get(key) or "").strip()
+            if not value:
+                continue
+            parsed = urlparse(value if "://" in value else "http://" + value)
+            host = (parsed.hostname or "").lower()
+            if host in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}:
+                loopback_seen = True
+            else:
+                return httpx.Client(timeout=timeout, transport=self._transport)
+        if loopback_seen:
+            return httpx.Client(
+                timeout=timeout, transport=self._transport, trust_env=False
+            )
         return httpx.Client(timeout=timeout, transport=self._transport)
 
     def _sleep_before_retry(

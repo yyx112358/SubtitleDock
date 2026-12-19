@@ -1852,6 +1852,13 @@ function renderJob(job, queueRank) {
     link.title = `${artifact.name}（${formatBytes(artifact.size)}）`;
     actions.append(link);
   }
+  if (job.status === "failed") {
+    const retry = el("button", "small", "重试");
+    retry.type = "button";
+    retry.title = "重新加入队列；已保存的语音转录和翻译检查点会被复用，避免重新识别";
+    retry.addEventListener("click", () => retryJob(job, retry));
+    actions.append(retry);
+  }
   const edit = el("button", "small", "调整选项");
   edit.type = "button";
   edit.title = "修改该任务的选项；运行中保存后会重启受影响阶段";
@@ -1948,6 +1955,8 @@ function updateJobsHeader(jobs) {
   if (summary) summary.textContent = parts.length ? `共 ${jobs.length} 个 · ${parts.join(" · ")}` : "暂无任务";
   const stopAll = $("#stopAllBtn");
   if (stopAll) stopAll.disabled = counts.queued + counts.running === 0;
+  const retryFailed = $("#retryFailedBtn");
+  if (retryFailed) retryFailed.disabled = counts.failed === 0;
   const clearFailed = $("#clearFailedBtn");
   if (clearFailed) clearFailed.disabled = counts.failed === 0;
   const clearCanceled = $("#clearCanceledBtn");
@@ -2093,6 +2102,58 @@ async function stopAllJobs(button) {
   try {
     const data = await apiFetch("/api/jobs/cancel-all", { method: "POST" });
     showToast(`已请求停止 ${data.canceled} 个任务`, "success");
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    button.textContent = oldText;
+    await refreshJobs();
+  }
+}
+
+async function retryJob(job, button) {
+  button.disabled = true;
+  button.textContent = "重试中…";
+  try {
+    const data = await apiFetch(`/api/jobs/${encodeURIComponent(job.id)}/retry`, {
+      method: "POST",
+    });
+    const reused = Boolean(data && data.transcript_reused);
+    showToast(
+      reused
+        ? "已重新入队：复用已识别转录，无需重新语音识别"
+        : "已重新加入队列（没有可复用转录，将重新识别）",
+      "success"
+    );
+    await refreshJobs();
+  } catch (err) {
+    showToast(err.message);
+    button.disabled = false;
+    button.textContent = "重试";
+  }
+}
+
+async function retryFailedJobs(button) {
+  const failed = lastJobsSnapshot.filter((job) => job.status === "failed");
+  if (failed.length === 0) {
+    showToast("当前没有失败的任务");
+    return;
+  }
+  const confirmed = await askConfirm({
+    title: "重试全部失败任务",
+    message: `将把 ${failed.length} 个失败任务重新加入队列。
+已完成的语音识别转录与翻译检查点会优先复用，只有找不到有效缓存的任务才会重新识别；源视频已不存在的任务会被跳过。`,
+    confirmText: "全部重试",
+  });
+  if (!confirmed) return;
+  button.disabled = true;
+  const oldText = button.textContent;
+  button.textContent = "重试中…";
+  try {
+    const data = await apiFetch("/api/jobs/retry-failed", { method: "POST" });
+    const parts = [`已重新入队 ${data.retried} 个失败任务`];
+    if (data.reused_transcript) parts.push(`${data.reused_transcript} 个复用已识别转录`);
+    if (data.skipped) parts.push(`跳过 ${data.skipped} 个`);
+    showToast(parts.join("，"), "success");
   } catch (err) {
     showToast(err.message);
   } finally {
@@ -2725,6 +2786,7 @@ async function init() {
   $("#inboxRefresh").addEventListener("click", loadInbox);
   $("#batchBtn").addEventListener("click", (event) => submitBatch(event.currentTarget));
   $("#stopAllBtn").addEventListener("click", (event) => stopAllJobs(event.currentTarget));
+  $("#retryFailedBtn").addEventListener("click", (event) => retryFailedJobs(event.currentTarget));
   $("#clearFailedBtn").addEventListener("click", (event) => clearFailedJobs(event.currentTarget));
   $("#clearCanceledBtn").addEventListener("click", (event) => clearCanceledJobs(event.currentTarget));
   $("#clearSkippedBtn").addEventListener("click", (event) => clearSkippedJobs(event.currentTarget));

@@ -23,7 +23,7 @@ from .errors import JobActiveError, JobCancelled, JobRestart, SubtitleDockError
 from .files import safe_output_stem
 from .media import find_existing_target_subtitles
 from .nas import is_cifs_mounted
-from .pipeline import run_pipeline
+from .pipeline import _asr_signature, run_pipeline
 from .schemas import (
     TERMINAL_STATUSES,
     JobParams,
@@ -1213,6 +1213,185 @@ class JobManager:
             self._queue.put(job_id)
             return self.store.get(job_id), "queued"
 
+    def retry_failed_job(self, job_id: str) -> tuple[JobRecord | None, str, bool]:
+        """Requeue a failed job, reusing its transcript/checkpoints when valid.
+
+        Returns ``(record, action, reused_transcript)`` where action is
+        ``missing``, ``not_failed``, ``source_missing`` or ``queued``.
+        """
+        reused = False
+        with self._state_lock:
+            record = self.store.get(job_id)
+            if record is None:
+                return None, "missing", False
+            if record.status != JobStatus.FAILED:
+                return record, "not_failed", False
+            source = Path(record.input_path)
+            if not source.is_file():
+                return record, "source_missing", False
+            reused = self._restore_retry_cache(record, source)
+            self.store.update(
+                job_id,
+                status=JobStatus.QUEUED,
+                stage=Stage.QUEUED,
+                progress=0.0,
+                error=None,
+                warnings=[],
+                artifacts=[],
+                detected_language=None,
+                translated=None,
+                latest_source_text=None,
+                latest_translation_text=None,
+                latest_start=None,
+                latest_end=None,
+                latest_translation_start=None,
+                latest_translation_end=None,
+                waiting_for=None,
+                llm_prompt_tokens=0,
+                llm_completion_tokens=0,
+                llm_total_tokens=0,
+                llm_cached_tokens=0,
+                llm_requests=0,
+                stage_started_at=None,
+                started_at=None,
+                finished_at=None,
+                output_mode_actual=None,
+                result_size=None,
+                result_mtime_ns=None,
+            )
+            self._restart_flags.discard(job_id)
+            self._skip_flags.discard(job_id)
+            event = self._events.get(job_id)
+            if event is None:
+                event = threading.Event()
+                self._events[job_id] = event
+            else:
+                event.clear()
+            self._queue.put(job_id)
+            return self.store.get(job_id), "queued", reused
+
+    def retry_failed_jobs(self) -> tuple[int, int, int]:
+        """Requeue every failed job; returns (retried, reused_transcript, skipped)."""
+        retried = 0
+        reused = 0
+        skipped = 0
+        for job_id in self.store.ids_by_status(JobStatus.FAILED):
+            record, action, transcript_reused = self.retry_failed_job(job_id)
+            if record is not None and action == "queued":
+                retried += 1
+                if transcript_reused:
+                    reused += 1
+            else:
+                skipped += 1
+        return retried, reused, skipped
+
+    def _retry_cache_dir(self, job_id: str) -> Path:
+        return self.settings.output_dir / job_id / "retry"
+
+    def _preserve_failed_work(self, job_id: str, work_dir: Path) -> None:
+        """Keep small ASR/translation caches after a job failure for retry."""
+        names = (
+            "asr_checkpoint.jsonl",
+            "transcript.json",
+            "translate_checkpoint.json",
+        )
+        retry_dir = self._retry_cache_dir(job_id)
+        for name in names:
+            source = work_dir / name
+            if not source.is_file():
+                continue
+            try:
+                retry_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, retry_dir / name)
+            except OSError as exc:
+                logger.warning(
+                    "cannot preserve retry cache %s for job %s: %s",
+                    name,
+                    job_id,
+                    exc,
+                )
+
+    def _restore_retry_cache(self, record: JobRecord, source: Path) -> bool:
+        """Restore valid transcript/checkpoints into work_dir before a retry."""
+        try:
+            stat = source.stat()
+        except OSError:
+            return False
+        if (
+            record.input_size is not None
+            and record.input_mtime_ns is not None
+            and (
+                stat.st_size != record.input_size
+                or stat.st_mtime_ns != record.input_mtime_ns
+            )
+        ):
+            return False
+        retry_dir = self._retry_cache_dir(record.id)
+        output_dir = self.settings.output_dir / record.id
+        work_dir = self.settings.work_dir / record.id
+        try:
+            work_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return False
+
+        asr_checkpoint = retry_dir / "asr_checkpoint.jsonl"
+        if asr_checkpoint.is_file():
+            try:
+                shutil.copy2(asr_checkpoint, work_dir / "asr_checkpoint.jsonl")
+            except OSError:
+                pass
+
+        model_name = (record.params.model or self.settings.asr_model).strip()
+        try:
+            signature = _asr_signature(model_name, record.params, self.settings)
+        except Exception:  # noqa: BLE001 - retry still works without reuse
+            signature = ""
+        reused = False
+        if signature:
+            candidates = (
+                output_dir / f"{safe_output_stem(record.input_name)}.transcript.json",
+                retry_dir / "transcript.json",
+            )
+            seen: set[Path] = set()
+            for candidate in candidates:
+                if candidate in seen or not candidate.is_file():
+                    continue
+                seen.add(candidate)
+                try:
+                    raw = candidate.read_text(encoding="utf-8")
+                    data = json.loads(raw)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if (
+                    data.get("model") != model_name
+                    or data.get("asr_signature") != signature
+                    or not data.get("segments")
+                ):
+                    continue
+                try:
+                    (work_dir / "transcript.json").write_text(
+                        raw, encoding="utf-8", newline="\n"
+                    )
+                    (work_dir / "transcript.signature").write_text(
+                        signature, encoding="utf-8"
+                    )
+                except OSError:
+                    continue
+                reused = True
+                break
+        if reused:
+            translate_checkpoint = retry_dir / "translate_checkpoint.json"
+            if translate_checkpoint.is_file():
+                try:
+                    shutil.copy2(
+                        translate_checkpoint, work_dir / "translate_checkpoint.json"
+                    )
+                except OSError:
+                    pass
+        return reused
+
     def _remove_job_artifacts(self, record: JobRecord) -> None:
         """Remove files produced by a finished job before re-running it."""
         for directory in (
@@ -1581,6 +1760,10 @@ class JobManager:
                 logger.info("job %s canceled", job_id)
         except Exception as exc:  # noqa: BLE001
             logger.exception("job %s failed", job_id)
+            # Preserve retry caches and remove the work dir before exposing the
+            # FAILED status, so an immediate retry cannot race the cleanup.
+            self._preserve_failed_work(job_id, work_dir)
+            shutil.rmtree(work_dir, ignore_errors=True)
             self.store.update(
                 job_id,
                 status=JobStatus.FAILED,

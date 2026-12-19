@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from conftest import requires_ffmpeg
 
 from subtitledock.jobs import JobManager
-from subtitledock.schemas import Stage
+from subtitledock.schemas import JobParams, Stage
 from subtitledock.types import Artifact, PipelineResult
 from subtitledock.web import create_app
 
@@ -1588,3 +1588,141 @@ def test_job_out_preserves_subtitle_track(settings):
         }
         listed = client.get("/api/jobs?limit=5").json()
         assert listed[0]["artifacts"] == finished["artifacts"]
+
+
+def test_retry_failed_job_endpoints_reuse_transcript(settings):
+    from subtitledock.files import safe_output_stem
+    from subtitledock.pipeline import _asr_signature
+
+    settings.ensure_dirs()
+    video = settings.inbox_dir / "retry video.mp4"
+    video.write_bytes(b"source bytes")
+    params = {"target_lang": "zh", "source_lang": "ja"}
+    signature = _asr_signature(settings.asr_model, JobParams(**params), settings)
+    calls: list[str] = []
+
+    def runner(input_path, params_arg, settings_arg, work_dir, output_dir, report, check_cancel):
+        calls.append(params_arg.model or "")
+        if len(calls) == 1:
+            payload = {
+                "input": "retry video.mp4",
+                "model": settings.asr_model,
+                "detected_language": "ja",
+                "language_probability": 0.9,
+                "duration": 2.0,
+                "segments": [{"start": 0.0, "end": 1.0, "text": "こんにちは", "words": []}],
+                "asr_signature": signature,
+            }
+            stem = safe_output_stem("retry video.mp4")
+            (output_dir / f"{stem}.transcript.json").write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+            (work_dir / "transcript.json").write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+            (work_dir / "translate_checkpoint.json").write_text("{}", encoding="utf-8")
+            raise RuntimeError("LLM 请求失败：ConnectError")
+        assert (work_dir / "transcript.json").is_file()
+        assert (work_dir / "translate_checkpoint.json").is_file()
+        srt = output_dir / "retry video.zh.srt"
+        srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+        return PipelineResult(
+            artifacts=[Artifact(srt.name, "subtitle", srt.stat().st_size)],
+            warnings=[],
+            detected_language="ja",
+            translated=True,
+        )
+
+    manager = JobManager(settings, runner=runner)
+    app = create_app(settings=settings, manager=manager)
+    with TestClient(app) as client:
+        created = client.post("/api/jobs", json={"filename": video.name, "options": params})
+        assert created.status_code == 200, created.text
+        job_id = created.json()["id"]
+        failed = _wait_job(client, job_id)
+        assert failed["status"] == "failed"
+        assert "LLM 请求失败" in failed["error"]
+
+        retried = client.post(f"/api/jobs/{job_id}/retry")
+        assert retried.status_code == 200, retried.text
+        body = retried.json()
+        assert body["transcript_reused"] is True
+        assert body["job"]["status"] == "queued"
+        assert body["job"]["error"] is None
+        done = _wait_job(client, job_id)
+        assert done["status"] == "done", done
+        assert len(calls) == 2
+        assert client.post(f"/api/jobs/{job_id}/retry").status_code == 409
+        assert client.post("/api/jobs/missing/retry").status_code == 404
+        empty = client.post("/api/jobs/retry-failed")
+        assert empty.status_code == 200
+        assert empty.json() == {"retried": 0, "reused_transcript": 0, "skipped": 0}
+
+
+def test_retry_failed_jobs_bulk_endpoint(settings):
+    from pathlib import Path
+
+    from subtitledock.files import safe_output_stem
+    from subtitledock.pipeline import _asr_signature
+
+    settings.ensure_dirs()
+    videos = []
+    for name in ("one.mp4", "two.mp4"):
+        path = settings.inbox_dir / name
+        path.write_bytes(b"video")
+        videos.append(path)
+    params = JobParams(target_lang="zh", source_lang="ja")
+    signature = _asr_signature(settings.asr_model, params, settings)
+    attempts = 0
+
+    def runner(input_path, params_arg, settings_arg, work_dir, output_dir, report, check_cancel):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            input_name = Path(input_path).name
+            payload = {
+                "input": input_name,
+                "model": settings.asr_model,
+                "detected_language": "ja",
+                "language_probability": 0.9,
+                "duration": 2.0,
+                "segments": [{"start": 0.0, "end": 1.0, "text": "hello", "words": []}],
+                "asr_signature": signature,
+            }
+            stem = safe_output_stem(input_name)
+            (output_dir / f"{stem}.transcript.json").write_text(
+                json.dumps(payload), encoding="utf-8"
+            )
+            (work_dir / "transcript.json").write_text(
+                json.dumps(payload), encoding="utf-8"
+            )
+            raise RuntimeError("LLM 请求失败")
+        assert (work_dir / "transcript.json").is_file()
+        srt = output_dir / "ok.srt"
+        srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+        return PipelineResult(
+            artifacts=[Artifact(srt.name, "subtitle", srt.stat().st_size)],
+            warnings=[],
+            detected_language="ja",
+            translated=True,
+        )
+
+    manager = JobManager(settings, runner=runner)
+    app = create_app(settings=settings, manager=manager)
+    with TestClient(app) as client:
+        job_ids = []
+        for video in videos:
+            response = client.post(
+                "/api/jobs", json={"filename": video.name, "options": params.model_dump()}
+            )
+            assert response.status_code == 200, response.text
+            job_ids.append(response.json()["id"])
+        for job_id in job_ids:
+            assert _wait_job(client, job_id)["status"] == "failed"
+
+        bulk = client.post("/api/jobs/retry-failed")
+        assert bulk.status_code == 200, bulk.text
+        assert bulk.json() == {"retried": 2, "reused_transcript": 2, "skipped": 0}
+        for job_id in job_ids:
+            assert _wait_job(client, job_id)["status"] == "done"
+        assert attempts == 4

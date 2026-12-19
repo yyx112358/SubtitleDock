@@ -16,6 +16,7 @@
 - **LLM 翻译**：任意 OpenAI 兼容接口（DeepSeek、OpenAI、Ollama 等）；带术语表与前文上下文；严格校验 JSON、失败重试、断点续跑；默认关闭思考模式以节省 Token 和时间。
 - **多条字幕轨**：已翻译的视频同时生成原文、译文、双语三条轨道（双语为原文在上、译文在下，每边最多 2 行）；`sidecar` 写三份 SRT，`mp4`/`replace` 内嵌三条软字幕轨（默认译文轨），源语言与目标语言相同时只生成原文一条。
 - **单任务调整选项**：可在网页上单独修改任意任务的参数；排队中直接生效，运行中保存后会中断并从受影响的阶段重启，已提取音频和未受影响的识别/翻译检查点会复用；已完成/失败/已取消任务保存后会重新入队。
+- **失败重试不重复识别**：失败任务保留已完成的识别转录、ASR 分段检查点与翻译检查点；单任务“重试”或“重试失败”会重新入队优先复用这些缓存，翻译/网络失败无需重新跑昂贵的语音识别；仅当源视频变化、参数/模型变化或缓存缺失时才回退重新识别。
 - **实时预览**：识别过程中按批翻译草稿并滚动展示原文/译文与时间戳；可逐任务关闭，识别结束后仍会全文正式翻译。
 - **三种输出方式**：
   1. `sidecar`：只把 SRT 写到原视频同目录（不复制视频）；
@@ -251,6 +252,7 @@ docker compose run --rm --no-deps app python -m subtitledock.cli download-models
 - 每个任务卡片的 **调整选项**：可修改目标/源语言、模型、输出模式、VAD、实时预览、术语表和高级识别参数。运行中保存会中断并重启受影响阶段（已完成音频提取会复用，未变化的识别/翻译检查点也会复用）；排队中直接生效；已完成/失败/已取消任务保存后重新入队（已完成任务仅修改实时预览不会重跑）。
 - **任务排序与插队**：任务列表把运行中的任务固定在最上方，并按当前进度从高到低排列；其后按实际队列顺序显示排队任务（带“排队第 N 位”），终态任务按最新在前；排队中的任务有 **移到队列顶部** 按钮，会优先被下一个空闲 worker 取走。
 - **清空已取消** / **清空失败**：一键删除对应终态任务记录和临时输出；单个任务卡片上也有“删除”。
+- **重试失败**：失败任务卡片提供“重试”按钮，任务区顶部提供“重试失败”批量按钮；重试会清空错误状态重新入队，优先复用 `data/output/<任务ID>/` 中保存的识别转录与检查点（无需重新语音识别），源视频已不存在（例如上传临时副本已清理）的任务会被跳过并提示。
 
 命令行批处理（Windows）：
 
@@ -286,6 +288,7 @@ Linux 可直接调用 API 或使用 `docker compose exec` 运行 CLI。
 | `LLM_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容接口地址 |
 | `LLM_API_KEY` | 空 | API Key；本地 LLM 可留空 |
 | `LLM_MODEL` | `deepseek-flash` | 翻译模型 |
+| `LLM_PROXY` | 空 | LLM 请求显式 HTTP(S) 代理（如 `http://host.docker.internal:7890`）；留空使用环境代理，但忽略容器内 `127.0.0.1/localhost` 回环代理 |
 | `LLM_BATCH_CUES` / `LLM_BATCH_CHARS` | `30` / `3000` | 每批字幕条数 / 字符上限 |
 | `LLM_THINKING` | `false` | 是否允许模型思考；`false` 会发送 `thinking: {"type":"disabled"}`，不支持时自动降级 |
 | `PREVIEW_TRANSLATION` | `true` | 识别中是否启用草稿预览翻译 |
@@ -299,6 +302,8 @@ Linux 可直接调用 API 或使用 `docker compose exec` 运行 CLI。
 | `MAX_UPLOAD_MB` | `4096` | 浏览器上传大小上限 |
 
 高级 ASR 阈值等其余选项见 `.env.example` 与网页“高级识别参数”折叠面板。
+
+> 如果新增了 VPN/代理软件后 Docker 内 LLM 全部报 `ConnectError: [Errno 111] Connection refused`：通常是 Windows 系统代理仍指向 `127.0.0.1:7890` 但代理程序未运行，Docker Desktop 会把系统代理静态转发到容器出网。请启动该代理并确认 7890 在监听，或关闭 Windows 系统代理后重启 Docker Desktop；需要显式走宿主机代理时在 `.env` 设置 `LLM_PROXY=http://host.docker.internal:7890`（容器内回环代理会被自动忽略）。
 
 ---
 
@@ -371,6 +376,8 @@ node --check subtitledock/static/app.js
 | `POST` | `/api/jobs/{id}/cancel` | 取消任务 |
 | `POST` | `/api/jobs/{id}/skip` | 跳过排队中/运行中的任务：标记为 `skipped`，视频回到候选列表并显示“已跳过”（终态任务返回 409） |
 | `POST` | `/api/jobs/cancel-all` | 全部停止 |
+| `POST` | `/api/jobs/{id}/retry` | 重试单个失败任务并从断点缓存恢复（返回 `job`、`transcript_reused`；非失败返回 409，源视频缺失返回 400） |
+| `POST` | `/api/jobs/retry-failed` | 批量重试全部失败任务（返回 `retried` / `reused_transcript` / `skipped`） |
 | `POST` | `/api/jobs/clear-failed` | 清空失败任务 |
 | `POST` | `/api/jobs/clear-canceled` | 清空已取消任务 |
 | `POST` | `/api/jobs/clear-skipped` | 清空已跳过任务及其临时输出 |

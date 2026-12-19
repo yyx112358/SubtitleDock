@@ -36,6 +36,8 @@ from .schemas import (
     InboxDuration,
     InboxFile,
     JobOut,
+    RetryFailedOut,
+    RetryOut,
     JobParams,
     JobStatus,
     JobUpdateRequest,
@@ -908,6 +910,29 @@ def create_app(
     def cancel_all_jobs() -> dict:
         records = manager.cancel_all()
         return {"canceled": len(records), "ids": [record.id for record in records]}
+
+    @app.post("/api/jobs/{job_id}/retry", response_model=RetryOut)
+    def retry_job(job_id: str) -> RetryOut:
+        record, action, reused = manager.retry_failed_job(job_id)
+        if record is None or action == "missing":
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if action == "not_failed":
+            raise HTTPException(status_code=409, detail="只有失败的任务可以重试")
+        if action == "source_missing":
+            raise HTTPException(
+                status_code=400,
+                detail="源视频文件不存在（上传副本可能已被清理），请重新提交该视频",
+            )
+        return RetryOut(job=job_out(record), transcript_reused=reused)
+
+    @app.post("/api/jobs/retry-failed", response_model=RetryFailedOut)
+    def retry_failed_jobs() -> RetryFailedOut:
+        retried, reused, skipped = manager.retry_failed_jobs()
+        return RetryFailedOut(
+            retried=retried,
+            reused_transcript=reused,
+            skipped=skipped,
+        )
 
     @app.post("/api/jobs/clear-failed")
     def clear_failed_jobs() -> dict:

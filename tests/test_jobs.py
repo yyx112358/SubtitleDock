@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -899,3 +900,99 @@ def test_param_change_scopes_are_specific():
     assert param_change_scopes(
         base, base.model_copy(update={"preview_translation": False})
     ) == {"preview"}
+
+
+def test_retry_failed_job_reuses_transcript_and_checkpoints(settings, tmp_path):
+    from subtitledock.files import safe_output_stem
+    from subtitledock.pipeline import _asr_signature
+
+    settings.ensure_dirs()
+    input_file = tmp_path / "input.mp4"
+    input_file.write_bytes(b"x")
+    params = JobParams(target_lang="zh", source_lang="ja")
+    signature = _asr_signature(
+        (params.model or settings.asr_model).strip(), params, settings
+    )
+    calls: list[int] = []
+
+    def runner(input_path, params_arg, settings_arg, work_dir, output_dir, report, check_cancel):
+        calls.append(1)
+        if len(calls) == 1:
+            payload = {
+                "input": "input.mp4",
+                "model": "large-v3",
+                "detected_language": "ja",
+                "language_probability": 0.9,
+                "duration": 2.0,
+                "segments": [
+                    {"start": 0.0, "end": 1.0, "text": "こんにちは", "words": []}
+                ],
+                "asr_signature": signature,
+            }
+            stem = safe_output_stem("input.mp4")
+            (output_dir / f"{stem}.transcript.json").write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+            (work_dir / "transcript.json").write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+            (work_dir / "asr_checkpoint.jsonl").write_text(
+                '{"type":"meta"}\n', encoding="utf-8"
+            )
+            (work_dir / "translate_checkpoint.json").write_text(
+                '{"fingerprint":"fp","translated":{},"usage":{}}', encoding="utf-8"
+            )
+            raise PipelineError("LLM 请求失败：ConnectError")
+        assert (work_dir / "transcript.json").is_file()
+        assert (work_dir / "transcript.signature").read_text(encoding="utf-8") == signature
+        assert (work_dir / "asr_checkpoint.jsonl").is_file()
+        assert (work_dir / "translate_checkpoint.json").is_file()
+        output = output_dir / "result.srt"
+        output.write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+        return PipelineResult(
+            artifacts=[Artifact("result.srt", "subtitle", output.stat().st_size)],
+            warnings=[],
+            detected_language="ja",
+            translated=True,
+        )
+
+    manager = JobManager(settings, runner=runner)
+    manager.start()
+    try:
+        record = manager.submit(params, input_file, "input.mp4")
+        failed = _wait_for(
+            lambda: (
+                job
+                if (job := manager.store.get(record.id)) and job.status == JobStatus.FAILED
+                else None
+            )
+        )
+        assert failed.error and "LLM 请求失败" in failed.error
+        retry_dir = settings.output_dir / record.id / "retry"
+        assert (retry_dir / "asr_checkpoint.jsonl").is_file()
+        assert (retry_dir / "translate_checkpoint.json").is_file()
+        assert (retry_dir / "transcript.json").is_file()
+        assert not (settings.work_dir / record.id).exists()
+
+        retried, action, reused = manager.retry_failed_job(record.id)
+        assert action == "queued"
+        assert reused is True
+        assert retried is not None and retried.status == JobStatus.QUEUED
+        assert retried.error is None
+        assert retried.progress == 0.0
+        done = _wait_for(
+            lambda: (
+                job
+                if (job := manager.store.get(record.id)) and job.status == JobStatus.DONE
+                else None
+            )
+        )
+        assert done.status == JobStatus.DONE
+        assert len(calls) == 2
+
+        _, action, _ = manager.retry_failed_job(record.id)
+        assert action == "not_failed"
+        _, action, _ = manager.retry_failed_job("missing")
+        assert action == "missing"
+    finally:
+        manager.shutdown()

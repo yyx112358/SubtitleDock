@@ -213,6 +213,17 @@ class JobOut(BaseModel):
     finished_at: str | None = None
 
 
+class RetryOut(BaseModel):
+    job: JobOut
+    transcript_reused: bool = False
+
+
+class RetryFailedOut(BaseModel):
+    retried: int
+    reused_transcript: int
+    skipped: int
+
+
 class UploadResponse(BaseModel):
     jobs: list[JobOut]
 

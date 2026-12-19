@@ -6,6 +6,7 @@
 
 ### Added
 
+- 失败任务无损重试：失败时保留 `asr_checkpoint.jsonl`、完整 `transcript.json` 与 `translate_checkpoint.json` 到 `data/output/<任务ID>/retry/`，再清理工作目录；新增 `POST /api/jobs/{id}/retry` 与 `POST /api/jobs/retry-failed`（前端“重试”/“重试失败”按钮），重新入队后按模型与参数签名校验并复用识别转录与翻译检查点，避免重复昂贵的语音识别；源视频变化/缺失或缓存签名不匹配时自动回退或跳过。同时修复状态变更与清理竞态（先保存缓存并清理工作目录，再暴露 `failed` 状态）。
 - 可选“加密记住 NAS 密码”：登录页勾选后凭据以 `scrypt` 派生密钥 + HMAC-SHA256 流/Encrypt-then-MAC 认证加密保存到 `data/nas_credentials.enc`（0600），容器重启后台自动挂载并解锁任务（不阻塞启动/健康检查）；`NAS_CRED_KEY` 可提供独立于数据卷的主口令，留空时使用自动生成的 `data/nas_cred_key`；新增 `POST /api/nas/forget` 与登录页“忘记已保存的密码”按钮，取消勾选并登录也会清除；状态接口增加 `remember_supported`、`remembered`、`auto_mounting`、`auto_mount_error`。
 - 收件箱时长改为渐进式探测：`GET /api/inbox` 立即返回文件列表（仅带已缓存时长与 `duration_pending` 标记），新增 `GET /api/inbox/duration?name=...` 由前端以 3 路并发逐文件探测并原地更新各行；切换 NAS 文件夹/刷新时中止旧探测队列，不再让数百个 SMB 视频的 `ffprobe` 阻塞首屏。
 - 任务卡片“打开视频”：点击在新标签页内联播放/打开视频，新增 `GET /api/jobs/{id}/video`（支持 `Range` 分段请求，优先视频产物、否则源视频；`JobOut.video_url`），浏览器上传的“仅字幕”任务在临时上传副本清理后不显示该按钮（容器内的 Linux 服务无法直接拉起 Windows 资源管理器，因此未实现“打开所在文件夹”）。
@@ -26,6 +27,7 @@
 
 ### Fixed
 
+- 修复 Docker 内 LLM 全部失败（`ConnectError: [Errno 111] Connection refused`）：Docker Desktop 继承 Windows 系统代理 `127.0.0.1:7890` 并将宿主机回环代理注入容器，代理未监听时容器内请求全被拒；翻译客户端现忽略 `127.0.0.1/localhost` 回环代理变量，新增 `LLM_PROXY` 可显式指定宿主机代理（如 `http://host.docker.internal:7890`），并在 README 说明需启动代理或关闭系统代理后重启 Docker Desktop。
 - 修复已完成任务卡片里三条字幕轨按钮都显示为“查看字幕 / 下载 SRT”的问题：任务记录读取时补回 `Artifact.track`，前端同时对缺少 `track` 的旧接口返回按字幕文件名推断原文/译文/双语标签。
 - 修复多个运行中任务在列表中未按进度排序的问题：`/api/jobs` 与前端渲染现在都将运行中任务按当前进度从高到低置顶（进度相同保持最新创建在前），排队任务顺序与终态排序不变。
 - 默认选项完整存入浏览器本地记忆：补齐 VAD 开关与术语表的保存、恢复和变更监听，刷新后不再回退默认值。
