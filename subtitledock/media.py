@@ -803,8 +803,17 @@ def verify_embedded_media(
     return info
 
 
-def sha256_file(path: Path, cancel_check: Callable[[], None] | None = None) -> str:
+def sha256_file(
+    path: Path,
+    cancel_check: Callable[[], None] | None = None,
+    progress_cb: Callable[[float], None] | None = None,
+) -> str:
     digest = hashlib.sha256()
+    try:
+        total = path.stat().st_size
+    except OSError:
+        total = 0
+    done = 0
     with path.open("rb") as handle:
         while True:
             if cancel_check is not None:
@@ -813,6 +822,9 @@ def sha256_file(path: Path, cancel_check: Callable[[], None] | None = None) -> s
             if not chunk:
                 break
             digest.update(chunk)
+            done += len(chunk)
+            if progress_cb is not None and total > 0:
+                progress_cb(min(1.0, done / total))
     return digest.hexdigest()
 
 
@@ -824,12 +836,14 @@ def publish_replaced_video(
     token: str,
     cancel_check: Callable[[], None] | None = None,
     progress_cb: Callable[[float], None] | None = None,
+    verify_sha256: bool = True,
 ) -> tuple[int, int | None]:
     """Copy a locally verified video next to the original and atomically swap it.
 
     The only temporary file written on the NAS/share is a hidden sequential
     staging copy. If anything fails or the job is cancelled, the staging copy
-    is removed and the original file is left untouched.
+    is removed and the original file is left untouched. Progress spans copy
+    (0-0.8), optional SHA-256 read-back (0.8-0.98) and ffprobe verification.
     """
     source = Path(local_file)
     original = Path(original_path)
@@ -837,6 +851,7 @@ def publish_replaced_video(
     if source_size <= 0:
         raise ReplaceFallback("本地封装文件为空")
     parent = original.parent
+    copy_span = 0.8 if verify_sha256 else 0.96
     try:
         original_stat = original.stat()
         original_mode = original_stat.st_mode & 0o777
@@ -852,8 +867,13 @@ def publish_replaced_video(
         raise ReplaceFallback(f"NAS 剩余空间不足（替换前需要约 {need_mb:.0f} MB 可用空间）")
 
     staging = parent / f".{original.name}.subtitledock-tmp-{token}-{uuid.uuid4().hex[:6]}"
+    logger.info(
+        "publish replace: copying %.1f MB local output to share staging (sha256=%s)",
+        source_size / 1048576,
+        verify_sha256,
+    )
     try:
-        source_digest = hashlib.sha256()
+        source_digest = hashlib.sha256() if verify_sha256 else None
         done = 0
         with source.open("rb") as fin, staging.open("wb") as fout:
             while True:
@@ -863,10 +883,11 @@ def publish_replaced_video(
                 if not chunk:
                     break
                 fout.write(chunk)
-                source_digest.update(chunk)
+                if source_digest is not None:
+                    source_digest.update(chunk)
                 done += len(chunk)
                 if progress_cb is not None and source_size > 0:
-                    progress_cb(min(1.0, done / source_size))
+                    progress_cb(min(1.0, done / source_size) * copy_span)
             fout.flush()
             try:
                 os.fsync(fout.fileno())
@@ -874,20 +895,35 @@ def publish_replaced_video(
                 pass
         if staging.stat().st_size != source_size:
             raise ReplaceFallback("暂存文件大小校验失败")
-        if sha256_file(staging, cancel_check) != source_digest.hexdigest():
-            raise ReplaceFallback("暂存文件 SHA-256 校验失败")
+        if verify_sha256:
+            def on_hash_progress(fraction: float) -> None:
+                if progress_cb is not None:
+                    progress_cb(0.8 + 0.18 * max(0.0, min(1.0, fraction)))
+
+            assert source_digest is not None
+            if sha256_file(staging, cancel_check, on_hash_progress) != source_digest.hexdigest():
+                raise ReplaceFallback("暂存文件 SHA-256 校验失败")
+        if progress_cb is not None:
+            progress_cb(0.98)
         expected = (
             expected_subtitles
             if expected_subtitles is not None
             else original_media.subtitle_streams + 1
         )
         verify_embedded_media(staging, original_media, expected)
+        if progress_cb is not None:
+            progress_cb(1.0)
         if cancel_check is not None:
             cancel_check()
         try:
             os.replace(staging, original)
         except OSError as exc:
             raise ReplaceFallback(f"替换原视频失败：{exc}") from exc
+        logger.info(
+            "publish replace: verified and atomically replaced %s (%.1f MB)",
+            original.name,
+            source_size / 1048576,
+        )
         try:
             os.chmod(original, original_mode)
         except OSError:

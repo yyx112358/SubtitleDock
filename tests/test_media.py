@@ -169,3 +169,52 @@ def test_publish_replaced_video_cancel_cleans_staging_and_keeps_original(
         )
     assert original.read_bytes() == before
     assert not list(nas_dir.glob(".*subtitledock-tmp-*"))
+
+
+def test_sha256_file_reports_progress(tmp_path):
+    import subtitledock.media as media_mod
+
+    blob = tmp_path / "blob.bin"
+    blob.write_bytes(b"x" * (media_mod._COPY_CHUNK * 2 + 123))
+    seen: list[float] = []
+    digest = media_mod.sha256_file(blob, progress_cb=seen.append)
+    assert len(digest) == 64
+    assert len(seen) >= 3
+    assert seen == sorted(seen)
+    assert seen[-1] == 1.0
+
+
+def test_publish_replaced_video_can_skip_sha256_and_reports_progress(
+    sample_video, tmp_path, monkeypatch
+):
+    import subtitledock.media as media_mod
+
+    local = tmp_path / "local.mp4"
+    shutil.copyfile(sample_video, local)
+    nas_dir = tmp_path / "nas-nohash"
+    nas_dir.mkdir()
+    original = nas_dir / "video.mp4"
+    shutil.copyfile(sample_video, original)
+    info = media_mod.probe_media(original)
+    monkeypatch.setattr(media_mod, "verify_embedded_media", lambda *args, **kwargs: info)
+
+    def fail_sha(*args, **kwargs):
+        raise AssertionError("sha256 read-back should be skipped")
+
+    monkeypatch.setattr(media_mod, "sha256_file", fail_sha)
+    events: list[float] = []
+    size, mtime_ns = publish_replaced_video(
+        local,
+        original,
+        info,
+        info.subtitle_streams + 1,
+        "jobtoken",
+        lambda: None,
+        events.append,
+        verify_sha256=False,
+    )
+    assert size == local.stat().st_size
+    assert mtime_ns is not None
+    assert original.read_bytes() == local.read_bytes()
+    assert events == sorted(events)
+    assert events[-1] == 1.0

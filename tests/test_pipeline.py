@@ -282,20 +282,51 @@ def test_exclusive_stage_serializes_and_reports_waiting():
 
 
 def test_exclusive_stage_wait_can_be_cancelled():
-    lock = pipeline._STAGE_LOCKS[Stage.MUXING]
-    assert lock.acquire(timeout=1.0)
-    try:
+    gate = pipeline._STAGE_GATES[Stage.MUXING]
+    assert gate._active == 0
+    with pipeline._exclusive_stage(Stage.MUXING, lambda: None, limit=1):
         def cancel() -> None:
             raise JobCancelled()
 
         with pytest.raises(JobCancelled):
-            with pipeline._exclusive_stage(Stage.MUXING, cancel):
+            with pipeline._exclusive_stage(Stage.MUXING, cancel, limit=1):
                 pass
-    finally:
-        lock.release()
-    # The lock must still be usable after a cancelled waiter.
-    with pipeline._exclusive_stage(Stage.MUXING, lambda: None):
+    # The gate must still be usable after a cancelled waiter.
+    with pipeline._exclusive_stage(Stage.MUXING, lambda: None, limit=1):
         pass
+
+
+def test_exclusive_stage_allows_configured_parallelism():
+    entered = threading.Event()
+    third_waiting = threading.Event()
+    release = threading.Event()
+    active_order: list[int] = []
+
+    def worker(index: int) -> None:
+        with pipeline._exclusive_stage(
+            Stage.MUXING,
+            lambda: None,
+            (lambda: third_waiting.set()) if index == 2 else None,
+            limit=2,
+        ):
+            active_order.append(index)
+            if len(active_order) == 2:
+                entered.set()
+            release.wait(5.0)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(3)]
+    for thread in threads:
+        thread.start()
+    try:
+        assert entered.wait(2.0)
+        assert third_waiting.wait(2.0)
+        assert len(active_order) == 2
+        release.set()
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(3.0)
+    assert sorted(active_order) == [0, 1, 2]
 
 
 @requires_ffmpeg
@@ -886,3 +917,105 @@ def test_pipeline_reuses_cached_transcript_without_extraction_or_asr(
     # Resume starts at the end of ASR instead of dropping back to low progress.
     assert min(progress_values) >= 65.0
     assert not (work_dir / "audio16k.wav").exists()
+
+
+@requires_ffmpeg
+def test_pipeline_replace_publish_does_not_hold_mux_gate(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    _install_fake_asr(monkeypatch)
+    settings.preview_translation = False
+    settings.mux_concurrency = 1
+    nas_dir = tmp_path / "nas-publish"
+    nas_dir.mkdir()
+    video = nas_dir / "publish.mp4"
+    shutil.copyfile(sample_video, video)
+
+    publish_entered = threading.Event()
+    release_publish = threading.Event()
+
+    def slow_publish(*args, **kwargs):
+        publish_entered.set()
+        assert release_publish.wait(5.0)
+        raise ReplaceFallback("simulated slow publish")
+
+    monkeypatch.setattr(pipeline, "publish_replaced_video", slow_publish)
+    result_holder: dict[str, object] = {}
+
+    def run_pipeline_call() -> None:
+        result_holder["result"] = pipeline.run_pipeline(
+            video,
+            JobParams(target_lang="en", source_lang="en", output_mode="replace", mux=True),
+            settings,
+            tmp_path / "work-pub",
+            tmp_path / "out-pub",
+            lambda *args, **kwargs: None,
+            lambda: None,
+        )
+
+    runner_thread = threading.Thread(target=run_pipeline_call, daemon=True)
+    runner_thread.start()
+    gate_acquired = threading.Event()
+    gate_thread = None
+    try:
+        assert publish_entered.wait(5.0)
+
+        def try_acquire_mux_gate() -> None:
+            with pipeline._exclusive_stage(Stage.MUXING, lambda: None, limit=1):
+                gate_acquired.set()
+
+        gate_thread = threading.Thread(target=try_acquire_mux_gate, daemon=True)
+        gate_thread.start()
+        assert gate_acquired.wait(1.0)
+    finally:
+        release_publish.set()
+        runner_thread.join(5.0)
+        if gate_thread is not None:
+            gate_thread.join(2.0)
+    assert not runner_thread.is_alive()
+    result = result_holder.get("result")
+    assert result is not None
+    assert result.output_mode_actual == "fallback_sidecar"
+
+
+@requires_ffmpeg
+def test_pipeline_replace_reads_local_source_copy_for_extract_and_mux(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    _install_fake_asr(monkeypatch)
+    settings.preview_translation = False
+    nas_dir = tmp_path / "nas-local-copy"
+    nas_dir.mkdir()
+    video = nas_dir / "localcopy.mp4"
+    shutil.copyfile(sample_video, video)
+    work_dir = tmp_path / "work-local-copy"
+
+    seen: dict[str, object] = {}
+    real_extract = pipeline.extract_audio
+    real_mux = pipeline.mux_embedded_local
+
+    def spy_extract(source, *args, **kwargs):
+        seen["extract"] = source
+        return real_extract(source, *args, **kwargs)
+
+    def spy_mux(source, *args, **kwargs):
+        seen["mux"] = source
+        return real_mux(source, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "extract_audio", spy_extract)
+    monkeypatch.setattr(pipeline, "mux_embedded_local", spy_mux)
+
+    result = pipeline.run_pipeline(
+        video,
+        JobParams(target_lang="en", source_lang="en", output_mode="replace", mux=True),
+        settings,
+        work_dir,
+        tmp_path / "out-local-copy",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    assert result.output_mode_actual == "replace"
+    local_copy = work_dir / "source.mp4"
+    assert local_copy.is_file()
+    assert seen["extract"] == local_copy
+    assert seen["mux"] == local_copy

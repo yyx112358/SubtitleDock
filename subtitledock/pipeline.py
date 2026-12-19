@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import queue
+import shutil
 import threading
 import wave
 from contextlib import contextmanager
@@ -47,15 +49,51 @@ logger = logging.getLogger(__name__)
 ReportFn = Callable[..., None]
 CancelCheck = Callable[[], None]
 
-# Only one job may run each heavy stage at a time. Running several FFmpeg
-# extractions or muxes in parallel mostly just competes for CPU/disk, and GPU
-# ASR is inherently serial. Jobs still overlap across different stages (one
-# extracting while another transcribes or translates).
-_STAGE_LOCKS: dict[Stage, threading.Lock] = {
-    Stage.EXTRACTING: threading.Lock(),
-    Stage.TRANSCRIBING: threading.Lock(),
-    Stage.TRANSLATING: threading.Lock(),
-    Stage.MUXING: threading.Lock(),
+# ASR is inherently serialized on the GPU. Other heavy stages have configurable
+# per-stage concurrency (extraction, translation, local muxing): several jobs
+# may overlap as long as their stage limit allows it. Jobs also overlap across
+# different stages. Waiting is cooperative and reports `waiting_for`.
+class _StageGate:
+    """Counting gate with cooperative waiting and a per-call limit."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._active = 0
+
+    def acquire(
+        self,
+        limit: int,
+        cancel_check: CancelCheck,
+        on_wait: Callable[[], None] | None,
+    ) -> None:
+        limit = max(1, int(limit))
+        reported_wait = False
+        while True:
+            cancel_check()
+            with self._cond:
+                if self._active < limit:
+                    self._active += 1
+                    return
+            if not reported_wait and on_wait is not None:
+                reported_wait = True
+                on_wait()
+            with self._cond:
+                if self._active < limit:
+                    continue
+                self._cond.wait(timeout=0.2)
+
+    def release(self) -> None:
+        with self._cond:
+            if self._active > 0:
+                self._active -= 1
+            self._cond.notify_all()
+
+
+_STAGE_GATES: dict[Stage, _StageGate] = {
+    Stage.EXTRACTING: _StageGate(),
+    Stage.TRANSCRIBING: _StageGate(),
+    Stage.TRANSLATING: _StageGate(),
+    Stage.MUXING: _StageGate(),
 }
 
 
@@ -64,21 +102,63 @@ def _exclusive_stage(
     stage: Stage,
     cancel_check: CancelCheck,
     on_wait: Callable[[], None] | None = None,
+    *,
+    limit: int = 1,
 ) -> Iterator[None]:
-    lock = _STAGE_LOCKS[stage]
-    reported_wait = False
-    while True:
-        cancel_check()
-        if lock.acquire(timeout=0.2):
-            break
-        if not reported_wait and on_wait is not None:
-            reported_wait = True
-            on_wait()
+    gate = _STAGE_GATES[stage]
+    gate.acquire(limit, cancel_check, on_wait)
     try:
         cancel_check()
         yield
     finally:
-        lock.release()
+        gate.release()
+
+
+_SOURCE_COPY_CHUNK = 4 * 1024 * 1024
+
+
+def _cache_local_source(
+    source: Path,
+    destination: Path,
+    total_size: int,
+    progress_cb: Callable[[float], None],
+    cancel_check: CancelCheck,
+) -> None:
+    """Copy the source video to a local temp path once (atomic on success)."""
+    partial = destination.with_name(destination.name + ".part")
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        done = 0
+        last_reported = -1.0
+        with source.open("rb") as fin, partial.open("wb") as fout:
+            while True:
+                cancel_check()
+                chunk = fin.read(_SOURCE_COPY_CHUNK)
+                if not chunk:
+                    break
+                fout.write(chunk)
+                done += len(chunk)
+                if total_size > 0:
+                    fraction = min(1.0, done / total_size)
+                    if fraction - last_reported >= 0.005 or done >= total_size:
+                        last_reported = fraction
+                        progress_cb(fraction)
+            fout.flush()
+            try:
+                os.fsync(fout.fileno())
+            except OSError:
+                pass
+        if done != total_size:
+            raise PipelineError(
+                f"本地缓存源视频大小不一致（{done} / {total_size} 字节）"
+            )
+        os.replace(partial, destination)
+    except BaseException:
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _usage_details(translator: object | None) -> dict[str, int]:
@@ -407,6 +487,10 @@ def run_pipeline(
         raise PipelineError("未配置语音识别模型（ASR_MODEL 或任务的 model 参数）。")
     source_setting = None if params.source_lang == "auto" else params.source_lang
     target_lang = params.target_lang
+    output_mode = params.output_mode
+    sidecar = output_mode == "sidecar"
+    replace_mode = output_mode == "replace"
+    should_mux = params.mux if output_mode is None else output_mode == "mp4"
 
     # Detect a reusable transcript before emitting low progress or extracting
     # audio: a retried job (or a restart between ASR and translation) jumps
@@ -448,8 +532,38 @@ def run_pipeline(
     cancel_check()
     audio_path = work_dir / "audio16k.wav"
 
+    # For jobs that will mux/subtitle-embed, keep a local copy of the source if
+    # possible: audio extraction and the local mux then read the local copy
+    # instead of reading the same large video from a slow network share twice.
+    mux_input_path = input_path
+    source_cache: Path | None = None
+    cache_candidate = work_dir / f"source{input_path.suffix.lower() or '.mp4'}"
+    try:
+        source_size = int(input_path.stat().st_size)
+    except OSError:
+        source_size = 0
+    if (
+        settings.cache_source_local
+        and media.has_video
+        and (replace_mode or should_mux)
+        and source_size > 0
+        and cache_candidate.is_file()
+    ):
+        try:
+            if cache_candidate.stat().st_size == source_size:
+                source_cache = cache_candidate
+                mux_input_path = cache_candidate
+        except OSError:
+            pass
+
+    extraction_base = 2.0
+    extraction_span = 10.0
+
     def on_extract_progress(fraction: float) -> None:
-        emit(Stage.EXTRACTING, 2.0 + 10.0 * max(0.0, min(1.0, fraction)))
+        emit(
+            Stage.EXTRACTING,
+            extraction_base + extraction_span * max(0.0, min(1.0, fraction)),
+        )
 
     if not reused_transcript:
         if _audio_usable(audio_path, media.duration):
@@ -459,10 +573,62 @@ def run_pipeline(
                 Stage.EXTRACTING,
                 cancel_check,
                 lambda: emit(Stage.EXTRACTING, 2.0, waiting_for=Stage.EXTRACTING.value),
+                limit=settings.extract_concurrency,
             ):
                 emit(Stage.EXTRACTING, 2.0, waiting_for="")
+                if (
+                    settings.cache_source_local
+                    and media.has_video
+                    and (replace_mode or should_mux)
+                    and source_cache is None
+                    and source_size > 0
+                ):
+                    try:
+                        free = shutil.disk_usage(work_dir).free
+                    except OSError:
+                        free = 0
+                    need = source_size * 2 + 256 * 1024 * 1024
+                    if free >= need:
+                        try:
+                            _cache_local_source(
+                                input_path,
+                                cache_candidate,
+                                source_size,
+                                lambda fraction: emit(
+                                    Stage.EXTRACTING,
+                                    2.0 + 7.0 * max(0.0, min(1.0, fraction)),
+                                ),
+                                cancel_check,
+                            )
+                            source_cache = cache_candidate
+                            mux_input_path = cache_candidate
+                            extraction_base = 9.0
+                            extraction_span = 3.0
+                        except JobCancelled:
+                            raise
+                        except Exception as exc:  # noqa: BLE001 - fall back to shared path
+                            logger.warning(
+                                "cannot cache source %s locally (%s); reading from network share",
+                                input_path.name,
+                                exc,
+                            )
+                            source_cache = None
+                            mux_input_path = input_path
+                            try:
+                                cache_candidate.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    else:
+                        logger.warning(
+                            "not enough local disk for source cache (%s); reading from network share",
+                            input_path.name,
+                        )
+                        try:
+                            cache_candidate.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                 extract_audio(
-                    input_path,
+                    mux_input_path,
                     audio_path,
                     media.audio_stream_index,
                     duration=media.duration,
@@ -687,6 +853,7 @@ def run_pipeline(
             Stage.TRANSLATING,
             cancel_check,
             lambda: emit(Stage.TRANSLATING, 68.0, waiting_for=Stage.TRANSLATING.value),
+            limit=settings.translate_concurrency,
         ):
             emit(Stage.TRANSLATING, 68.0, waiting_for="")
             target_cfg = SubtitleConfig.from_settings(settings)
@@ -781,10 +948,6 @@ def run_pipeline(
     embed_tracks = _build_embed_tracks(srt_paths, source_lang, target_lang, translated)
     emit(Stage.RENDERING, 92.0)
 
-    output_mode = params.output_mode
-    sidecar = output_mode == "sidecar"
-    replace_mode = output_mode == "replace"
-    should_mux = params.mux if output_mode is None else output_mode == "mp4"
     if sidecar:
         actual_mode = "sidecar"
     elif replace_mode:
@@ -821,24 +984,28 @@ def run_pipeline(
     if replace_mode:
         cancel_check()
         fallback_reason: str | None = None
-        codec = replace_subtitle_codec(input_path)
+        codec = replace_subtitle_codec(mux_input_path)
         if not media.has_video:
             fallback_reason = "输入文件没有视频画面"
         elif codec is None:
             fallback_reason = f"容器格式 {input_path.suffix or '未知'} 不支持通用软字幕内嵌"
         if fallback_reason is None:
             local_embed = work_dir / f"subtitledock-embed{input_path.suffix.lower()}"
-            with _exclusive_stage(
-                Stage.MUXING,
-                cancel_check,
-                lambda: emit(Stage.MUXING, 92.0, waiting_for=Stage.MUXING.value),
-            ):
-                emit(Stage.MUXING, 92.0, waiting_for="")
-                try:
-                    if local_embed.exists():
-                        local_embed.unlink()
+            expected_subs = expected_embedded_subtitle_count(
+                media, target_lang, source_lang, len(embed_tracks)
+            )
+            try:
+                if local_embed.exists():
+                    local_embed.unlink()
+                with _exclusive_stage(
+                    Stage.MUXING,
+                    cancel_check,
+                    lambda: emit(Stage.MUXING, 92.0, waiting_for=Stage.MUXING.value),
+                    limit=settings.mux_concurrency,
+                ):
+                    emit(Stage.MUXING, 92.0, waiting_for="")
                     mux_embedded_local(
-                        input_path,
+                        mux_input_path,
                         embed_tracks,
                         local_embed,
                         media,
@@ -846,38 +1013,39 @@ def run_pipeline(
                         cancel_check,
                     )
                     emit(Stage.MUXING, 95.0)
-                    expected_subs = expected_embedded_subtitle_count(
-                        media, target_lang, source_lang, len(embed_tracks)
-                    )
                     verify_embedded_media(local_embed, media, expected_subs)
                     emit(Stage.MUXING, 96.0)
-                    result_size, result_mtime_ns = publish_replaced_video(
-                        local_embed,
-                        input_path,
-                        media,
-                        expected_subs,
-                        work_dir.name or "job",
-                        cancel_check,
-                        lambda fraction: emit(
-                            Stage.MUXING, 96.0 + 3.5 * max(0.0, min(1.0, fraction))
-                        ),
-                    )
-                    actual_mode = "replace"
-                    warnings.append(f"已内嵌字幕并替换原视频：{input_path}")
-                except JobCancelled:
-                    raise
-                except ReplaceFallback as exc:
-                    fallback_reason = str(exc)
-                except PipelineError as exc:
-                    fallback_reason = str(exc)
-                except Exception as exc:  # noqa: BLE001 - never risk the original
-                    logger.exception("replace mode failed for %s; falling back", input_path.name)
-                    fallback_reason = f"{type(exc).__name__}: {exc}"
-                finally:
-                    try:
-                        local_embed.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                # Publishing to the share (slow sequential copy + read-back
+                # verification + atomic replace) deliberately runs outside the
+                # mux gate: other jobs may mux locally while this one uploads.
+                result_size, result_mtime_ns = publish_replaced_video(
+                    local_embed,
+                    input_path,
+                    media,
+                    expected_subs,
+                    work_dir.name or "job",
+                    cancel_check,
+                    lambda fraction: emit(
+                        Stage.MUXING, 96.0 + 3.5 * max(0.0, min(1.0, fraction))
+                    ),
+                    verify_sha256=settings.replace_verify_sha256,
+                )
+                actual_mode = "replace"
+                warnings.append(f"已内嵌字幕并替换原视频：{input_path}")
+            except JobCancelled:
+                raise
+            except ReplaceFallback as exc:
+                fallback_reason = str(exc)
+            except PipelineError as exc:
+                fallback_reason = str(exc)
+            except Exception as exc:  # noqa: BLE001 - never risk the original
+                logger.exception("replace mode failed for %s; falling back", input_path.name)
+                fallback_reason = f"{type(exc).__name__}: {exc}"
+            finally:
+                try:
+                    local_embed.unlink(missing_ok=True)
+                except OSError:
+                    pass
         if fallback_reason is not None:
             cancel_check()
             written = write_sidecar_srts()
@@ -894,11 +1062,12 @@ def run_pipeline(
             Stage.MUXING,
             cancel_check,
             lambda: emit(Stage.MUXING, 92.0, waiting_for=Stage.MUXING.value),
+            limit=settings.mux_concurrency,
         ):
             emit(Stage.MUXING, 92.0, waiting_for="")
             mp4_path = output_dir / f"{stem}.{target_lang}.mp4"
             mode = mux_subtitles_into_mp4(
-                input_path,
+                mux_input_path,
                 embed_tracks,
                 mp4_path,
                 media,

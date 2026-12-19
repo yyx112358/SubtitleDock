@@ -28,10 +28,22 @@ class Settings(BaseSettings):
     model_dir: Path = Path("./models")
     max_upload_mb: int = Field(default=4096, ge=1, le=100000)
     allowed_extensions: str = "mp4,mkv,mov,avi,webm,m4v,ts,flv,wmv"
-    # Number of job worker slots. Each heavy stage (extract/ASR/translate/mux)
-    # is single-flight across jobs in pipeline.py, while different stages can
-    # still overlap for different jobs.
-    max_concurrent_jobs: int = Field(default=4, ge=1, le=8)
+    # Number of job worker slots. ASR remains globally serialized (GPU), while
+    # extraction, translation, local muxing and NAS publishing can overlap on
+    # different jobs; per-stage limits below keep heavy stages bounded.
+    max_concurrent_jobs: int = Field(default=8, ge=1, le=8)
+    # Parallelism for the non-ASR heavy stages. ASR stays single-flight.
+    extract_concurrency: int = Field(default=2, ge=1, le=8)
+    translate_concurrency: int = Field(default=3, ge=1, le=8)
+    mux_concurrency: int = Field(default=2, ge=1, le=8)
+    # Copy the source video to the local work directory before audio extraction
+    # so both extraction and the local subtitle mux read the local copy instead
+    # of reading the same file from a slow network share twice.
+    cache_source_local: bool = True
+    # Read back the staged replacement file and compare SHA-256 before the
+    # atomic swap. Very safe, but on a slow share it is another full read;
+    # disabling still checks byte size and ffprobe stream layout.
+    replace_verify_sha256: bool = True
 
     # Network / model download
     hf_endpoint: str | None = None

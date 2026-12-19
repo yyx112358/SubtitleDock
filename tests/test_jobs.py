@@ -1233,3 +1233,15 @@ def test_asr_overlaps_next_job_audio_preparation(settings, tmp_path):
     finally:
         release.set()
         manager.shutdown()
+
+
+def test_config_defaults_allow_non_asr_stage_parallelism():
+    from subtitledock.config import Settings
+
+    fields = Settings.model_fields
+    assert fields["max_concurrent_jobs"].default == 8
+    assert fields["extract_concurrency"].default == 2
+    assert fields["translate_concurrency"].default == 3
+    assert fields["mux_concurrency"].default == 2
+    assert fields["cache_source_local"].default is True
+    assert fields["replace_verify_sha256"].default is True

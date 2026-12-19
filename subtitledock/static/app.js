@@ -462,7 +462,16 @@ function updateJobProgressDetail(card, job, now) {
     const fraction = Math.max(0, Math.min(1, (progress - range[0]) / (range[1] - range[0])));
     if (job.stage === "extracting") add(`提取音频进度 ${Math.round(fraction * 100)}%`);
     if (job.stage === "translating") add(`翻译进度 ${Math.round(fraction * 100)}%`);
-    if (job.stage === "muxing") add("正在写入 MP4，长视频可能需要几分钟");
+    if (job.stage === "muxing") {
+      if (progress >= 96.0) {
+        const publishFraction = Math.max(0, Math.min(1, (progress - 96.0) / 3.5));
+        add(`正在写入 NAS 暂存并校验（${Math.round(publishFraction * 100)}%）`);
+      } else if (progress >= 95.0) {
+        add("正在本地校验封装结果");
+      } else {
+        add("正在本地封装字幕（流复制，不重编码）");
+      }
+    }
   }
 
   const metric = stageMetric(job);

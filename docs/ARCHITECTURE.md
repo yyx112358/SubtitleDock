@@ -23,8 +23,8 @@ run_pipeline：
 - `jobs` 表保存状态、阶段、进度、参数、错误/警告、产物、最新原文/译文、Token、时间戳、来源指纹与替换结果指纹。
 - 进程内队列为可提升优先级的 FIFO（`_JobQueue`）：`POST /api/jobs/{id}/move-to-top` 将排队中的任务移到队首，下一个空闲 worker 优先取走；取消排队任务时同步从队列移除。`/api/jobs` 按“运行中（按进度从高到低）→ 排队（按真实队列顺序，附 `queue_position`）→ 终态最新在前”排序，并保证活动任务不受 `limit` 截断影响。
 - 服务启动时把上次残留的 `running` 任务改回 `queued`（`requeue_interrupted`），保留 `data/work/<job>/` 检查点。
-- 四个重阶段分别有全局 `threading.Lock`：`extracting`、`transcribing`、`translating`、`muxing`。同一阶段同时只执行一个任务；等待时任务卡显示 `waiting_for`。不同阶段可重叠执行。
-- GPU 推理另有全局 `_inference_slot` 信号量串行执行。
+- 重阶段通过计数门 `_StageGate` 限流：`extracting`、`translating`、`muxing` 的并发上限分别来自 `EXTRACT_CONCURRENCY`（默认 2）、`TRANSLATE_CONCURRENCY`（默认 3）、`MUX_CONCURRENCY`（默认 2）；`transcribing` 固定 1。等待时任务卡显示 `waiting_for`，不同阶段可重叠执行。替换模式中封装门只覆盖本地 mux 与本地校验，耗时的 NAS 暂存复制/校验/原子替换在门外执行。
+- GPU 推理另有全局 `_inference_slot` 信号量串行执行；调度器 ASR 占位上限为 `max(1, min(2, worker_count - 1))`（1 个识别 + 1 个预取准备）。
 - 协作式取消：每个任务有 `threading.Event`；ASR 每段、翻译每批、解码/复制/封装循环中都会检查并在安全点退出；取消时清理临时文件和上传副本。
 
 ## 3. 断点续跑
@@ -52,11 +52,11 @@ run_pipeline：
 
 ### 替换原视频协议
 
-1. 在本地 `work/<job>/` 由 FFmpeg 进行流复制封装：`-map 0` 保留原视频全部流与章节，追加原文/译文/双语字幕轨；若输入已有属于同一目标语言的 `SubtitleDock` 旧轨（译文/双语轨及原文轨）则先排除，避免重复叠轨。
-2. 本地 `ffprobe` 校验视频流/音轨数量、时长容差、新增字幕轨数量。
+1. 开启 `CACHE_SOURCE_LOCAL` 时，先在提取阶段把源视频复制到本地 `work/<job>/source.<ext>`（空间不足自动回退）；音频提取与后续本地封装都读该本地副本，避免从 NAS 重复读取。在本地 `work/<job>/` 由 FFmpeg 进行流复制封装：`-map 0` 保留原视频全部流与章节，追加原文/译文/双语字幕轨；若输入已有属于同一目标语言的 `SubtitleDock` 旧轨（译文/双语轨及原文轨）则先排除，避免重复叠轨。
+2. 本地 `ffprobe` 校验视频流/音轨数量、时长容差、新增字幕轨数量。此步仍在封装门内。
 3. 检查原视频所在文件系统剩余空间（新文件大小 + 32MB 余量）。
-4. 将本地文件按 4MB 块顺序复制到原视频同目录的隐藏暂存文件 `.<原名>.subtitledock-tmp-<job>-<rand>`，计算源 SHA-256、`fsync`。
-5. 校验暂存文件大小、SHA-256、`ffprobe` 流信息。
+4. 释放封装门后，将本地文件按 4MB 块顺序复制到原视频同目录的隐藏暂存文件 `.<原名>.subtitledock-tmp-<job>-<rand>`，`fsync`；`REPLACE_VERIFY_SHA256=true` 时同时计算源 SHA-256。
+5. 校验暂存文件大小、SHA-256（可关闭）和 `ffprobe` 流信息，进度回调覆盖复制与回读阶段。
 6. `os.replace(staging, original)` 同目录原子替换；恢复权限位（忽略失败）。
 7. 返回替换后的 `size` 与 `mtime_ns`，写入 `jobs.result_size/result_mtime_ns` 供批量跳过判断。
 8. 任意失败/取消都会在 `finally` 删除暂存与本地临时文件，原视频保持不变；`replace` 捕获普通异常后回退 `sidecar` SRT 并记录警告，`JobCancelled`/`JobRestart` 继续向上传播。
