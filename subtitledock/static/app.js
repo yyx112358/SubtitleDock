@@ -41,6 +41,14 @@ const LANGUAGE_LABELS = {
 };
 
 const PREF_KEY = "subtitledock.preferences.v1";
+// v2: VAD defaults to a conservative preset on the server; old saved
+// "vadFilter: false" / VAD tuning overrides belonged to the old off default.
+const PREF_VERSION = 2;
+const PREF_VAD_ASR_KEYS = [
+  "vad_threshold",
+  "vad_min_silence_ms",
+  "vad_speech_pad_ms",
+];
 const PREF_FIELDS = {
   targetLang: "#targetLang",
   sourceLang: "#sourceLang",
@@ -597,7 +605,7 @@ function collectOptions() {
 }
 
 function collectPreferences() {
-  const prefs = {};
+  const prefs = { version: PREF_VERSION };
   for (const [key, selector] of Object.entries(PREF_FIELDS)) {
     const node = $(selector);
     if (node) prefs[key] = node.value;
@@ -639,6 +647,23 @@ function readLocalPreferences() {
   return null;
 }
 
+function normalizePreferences(prefs) {
+  if (!prefs || typeof prefs !== "object" || Array.isArray(prefs)) return null;
+  if (Number(prefs.version) >= PREF_VERSION) return prefs;
+  const migrated = { ...prefs, version: PREF_VERSION };
+  // Let the newly enabled conservative VAD default apply once; after this
+  // migration the saved switch is respected again (including explicit "off").
+  delete migrated.vadFilter;
+  if (migrated.asr && typeof migrated.asr === "object" && !Array.isArray(migrated.asr)) {
+    const asr = { ...migrated.asr };
+    for (const key of PREF_VAD_ASR_KEYS) delete asr[key];
+    migrated.asr = asr;
+  } else if (migrated.asr !== undefined) {
+    delete migrated.asr;
+  }
+  return migrated;
+}
+
 let prefsSyncTimer = null;
 let prefsSyncPending = null;
 let prefsPageHideBound = false;
@@ -677,8 +702,10 @@ function savePreferences() {
 }
 
 function restorePreferences(loaded) {
-  const prefs = loaded !== undefined ? loaded : readLocalPreferences();
-  if (!prefs || typeof prefs !== "object" || Array.isArray(prefs)) return;
+  const prefs = normalizePreferences(
+    loaded !== undefined ? loaded : readLocalPreferences()
+  );
+  if (!prefs) return;
   for (const [key, selector] of Object.entries(PREF_FIELDS)) {
     const node = $(selector);
     const value = prefs[key];
@@ -729,8 +756,12 @@ function updateLanguageHint() {
 }
 
 async function initPreferences() {
-  const localPrefs = readLocalPreferences();
-  if (localPrefs) restorePreferences(localPrefs);
+  const rawLocalPrefs = readLocalPreferences();
+  const localPrefs = normalizePreferences(rawLocalPrefs);
+  if (localPrefs) {
+    restorePreferences(localPrefs);
+    if (rawLocalPrefs !== localPrefs) writeLocalPreferences(localPrefs);
+  }
   const bind = (selector) => {
     const node = $(selector);
     if (!node) return;
@@ -783,8 +814,16 @@ async function initPreferences() {
     });
     if (!response.ok) return;
     const data = await response.json();
-    const serverPrefs = data && data.preferences;
-    if (!serverPrefs || typeof serverPrefs !== "object" || Array.isArray(serverPrefs)) return;
+    const rawServerPrefs = data && data.preferences;
+    if (
+      !rawServerPrefs ||
+      typeof rawServerPrefs !== "object" ||
+      Array.isArray(rawServerPrefs)
+    ) {
+      return;
+    }
+    const serverPrefs = normalizePreferences(rawServerPrefs);
+    if (!serverPrefs) return;
     if (!localPrefs) {
       // localStorage was cleared/unavailable: recover the saved backup.
       if (Object.keys(serverPrefs).length > 0) {

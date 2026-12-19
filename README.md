@@ -298,7 +298,8 @@ Linux 可直接调用 API 或使用 `docker compose exec` 运行 CLI。
 | `ASR_DEVICE` | `auto` | `auto` / `cuda` / `cpu` |
 | `ASR_COMPUTE_TYPE` | `auto` | GPU 默认 `int8_float16`，CPU 默认 `int8` |
 | `ASR_BEAM_SIZE` | `5` | 解码 beam 大小 |
-| `ASR_VAD_FILTER` | `false` | 是否跳过静音段；背景音乐下可能漏词 |
+| `ASR_VAD_FILTER` | `true` | 是否启用保守 Silero VAD（只跳过明显静音、保留轻声；可设 `false` 回退完整识别） |
+| `ASR_VAD_THRESHOLD` / `ASR_VAD_MIN_SILENCE_MS` / `ASR_VAD_SPEECH_PAD_MS` | `0.25` / `2000` / `800` | 保守 VAD 预设：低阈值多留语音、仅超过 2 秒的静音切块、语音前后各补 800ms，宁可多留不误删 |
 | `MAX_CONCURRENT_JOBS` | `4` | 任务 worker 数；每个重阶段仍单任务执行 |
 | `MAX_UPLOAD_MB` | `4096` | 浏览器上传大小上限 |
 

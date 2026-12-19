@@ -286,3 +286,45 @@ def test_transcribe_audio_reports_waiting_for_inference_slot(settings, monkeypat
     finally:
         releaser.join()
     assert waits == [True, False]
+
+
+def test_config_defaults_enable_conservative_vad():
+    from subtitledock.config import Settings
+
+    fields = Settings.model_fields
+    assert fields["asr_vad_filter"].default is True
+    assert fields["asr_vad_threshold"].default == 0.25
+    assert fields["asr_vad_min_silence_ms"].default == 2000
+    assert fields["asr_vad_speech_pad_ms"].default == 800
+
+
+def test_conservative_vad_defaults_are_forwarded(settings, monkeypatch):
+    settings = settings.model_copy(
+        update={
+            "asr_vad_filter": True,
+            "asr_vad_threshold": 0.25,
+            "asr_vad_min_silence_ms": 2000,
+            "asr_vad_speech_pad_ms": 800,
+        }
+    )
+    fake_model = FakeModel()
+    monkeypatch.setattr(asr, "_get_model", lambda settings_arg, model_name: fake_model)
+    monkeypatch.setattr(asr, "_load_wav_16k_mono", lambda path: object())
+
+    asr.transcribe_audio(
+        settings,
+        "large-v3",
+        "unused.wav",
+        "ja",
+        2.0,
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+
+    options = fake_model.transcribe_options[0]
+    assert options["vad_filter"] is True
+    assert options["vad_parameters"] == {
+        "threshold": 0.25,
+        "min_silence_duration_ms": 2000,
+        "speech_pad_ms": 800,
+    }

@@ -550,6 +550,46 @@ class JobStore:
                 conn.commit()
         return cursor.rowcount > 0
 
+    def migrate_legacy_vad_defaults(self) -> int:
+        """One-time migration for jobs saved while VAD was off by default.
+
+        The web form used to store ``vad_filter: false`` explicitly on every
+        queued job. Clear that snapshot (so ``None`` inherits the server's new
+        conservative VAD preset) for jobs that are still waiting. Running jobs
+        are left untouched: they are requeued right afterwards with their
+        existing ASR checkpoint, which must keep matching recognition options.
+        """
+        with self._lock:
+            with closing(self._connect()) as conn:
+                version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                if version >= 1:
+                    return 0
+                rows = conn.execute(
+                    "SELECT id, params_json FROM jobs WHERE status = ?",
+                    (JobStatus.QUEUED.value,),
+                ).fetchall()
+                migrated = 0
+                for row in rows:
+                    try:
+                        params = JobParams.model_validate_json(row["params_json"])
+                    except ValueError:
+                        continue
+                    if params.vad_filter is not False:
+                        continue
+                    updated = params.model_copy(update={"vad_filter": None})
+                    conn.execute(
+                        "UPDATE jobs SET params_json = ?, options_key = ? WHERE id = ?",
+                        (
+                            updated.model_dump_json(),
+                            job_options_key(updated),
+                            row["id"],
+                        ),
+                    )
+                    migrated += 1
+                conn.execute("PRAGMA user_version = 1")
+                conn.commit()
+                return migrated
+
     def requeue_interrupted(self) -> int:
         """Put jobs left running by a previous process back into the queue.
 
@@ -704,11 +744,17 @@ class JobManager:
         self._events: dict[str, threading.Event] = {}
         self._restart_flags: set[str] = set()
         self._skip_flags: set[str] = set()
-        # Only one job at a time may occupy the serialized ASR stage. Jobs
-        # that can reuse a cached transcript skip that claim and run right
-        # away; jobs that need ASR are deferred until the claim is free.
+        # Jobs entering the serialized ASR stage need a pipeline slot. Allow
+        # the one currently transcribing plus one next job preparing its audio
+        # (probing/extracting), so ASR overlaps the next job's preparation.
+        # With a single extra slot the remaining workers stay available for
+        # jobs reusing cached transcripts and for translation/rendering.
+        # Small worker pools (1-2) keep a single slot so the fast lane never
+        # loses its only worker to prefetching.
+        worker_count = max(1, int(settings.max_concurrent_jobs))
+        self._asr_claim_limit = max(1, min(2, worker_count - 1))
         self._asr_claim_lock = threading.RLock()
-        self._asr_claim_owner: str | None = None
+        self._asr_claims: set[str] = set()
         self._needs_asr_cache: dict[str, bool] = {}
         self._state_lock = threading.RLock()
         self._stop = threading.Event()
@@ -727,6 +773,12 @@ class JobManager:
             if self._started:
                 return
             self.store.initialize()
+            migrated_vad = self.store.migrate_legacy_vad_defaults()
+            if migrated_vad:
+                logger.info(
+                    "Migrated %d queued job(s) to inherit the conservative VAD default",
+                    migrated_vad,
+                )
             interrupted = self.store.requeue_interrupted()
             if interrupted:
                 logger.info("Requeued %d interrupted job(s) for resume", interrupted)
@@ -1581,16 +1633,18 @@ class JobManager:
         if not self._job_needs_asr_slot(job_id):
             return True
         with self._asr_claim_lock:
-            if self._asr_claim_owner is not None:
+            if job_id in self._asr_claims:
+                return True
+            if len(self._asr_claims) >= self._asr_claim_limit:
                 return False
-            self._asr_claim_owner = job_id
+            self._asr_claims.add(job_id)
             return True
 
     def _release_asr_claim(self, job_id: str) -> None:
         released = False
         with self._asr_claim_lock:
-            if self._asr_claim_owner == job_id:
-                self._asr_claim_owner = None
+            if job_id in self._asr_claims:
+                self._asr_claims.discard(job_id)
                 released = True
         if released:
             self._queue.wake()

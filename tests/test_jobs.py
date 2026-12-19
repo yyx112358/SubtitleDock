@@ -1127,3 +1127,109 @@ def test_retried_job_with_cached_transcript_runs_while_asr_slot_busy(settings, t
     finally:
         release_long.set()
         manager.shutdown()
+
+
+def test_legacy_queued_jobs_inherit_conservative_vad_default(settings):
+    from subtitledock.jobs import job_options_key
+
+    store = JobStore(settings.db_path)
+    store.initialize()
+    now = utc_now_iso()
+
+    def make_record(job_id: str, status: JobStatus, vad: bool) -> JobRecord:
+        params = JobParams(target_lang="zh", source_lang="ja", vad_filter=vad)
+        return JobRecord(
+            id=job_id,
+            status=status,
+            stage=Stage.QUEUED,
+            progress=0.0,
+            input_name=f"{job_id}.mp4",
+            input_path=f"/tmp/{job_id}.mp4",
+            params=params,
+            options_key=job_options_key(params),
+            created_at=now,
+            updated_at=now,
+        )
+
+    store.create(make_record("queued-off", JobStatus.QUEUED, False))
+    store.create(make_record("queued-on", JobStatus.QUEUED, True))
+    store.create(make_record("running-off", JobStatus.RUNNING, False))
+    store.create(make_record("done-off", JobStatus.DONE, False))
+
+    assert store.migrate_legacy_vad_defaults() == 1
+    assert store.migrate_legacy_vad_defaults() == 0
+
+    queued = store.get("queued-off")
+    assert queued.params.vad_filter is None
+    assert queued.options_key == job_options_key(queued.params)
+    assert store.get("queued-on").params.vad_filter is True
+    assert store.get("running-off").params.vad_filter is False
+    assert store.get("done-off").params.vad_filter is False
+
+
+def test_asr_overlaps_next_job_audio_preparation(settings, tmp_path):
+    settings.ensure_dirs()
+    settings.max_concurrent_jobs = 4
+    for name in ("long.mp4", "prefetch.mp4", "blocked.mp4"):
+        (tmp_path / name).write_bytes(b"source")
+
+    long_started = threading.Event()
+    prefetch_started = threading.Event()
+    release = threading.Event()
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        name = input_path.name
+        if name == "long.mp4":
+            report(Stage.TRANSCRIBING, 20.0)
+            long_started.set()
+            while not release.is_set():
+                check_cancel()
+                time.sleep(0.01)
+        elif name == "prefetch.mp4":
+            report(Stage.EXTRACTING, 6.0)
+            prefetch_started.set()
+            while not release.is_set():
+                check_cancel()
+                time.sleep(0.01)
+        report(Stage.TRANSLATING, 72.0)
+        out = output_dir / "out.srt"
+        out.write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n", encoding="utf-8")
+        return PipelineResult(
+            artifacts=[Artifact("out.srt", "subtitle", out.stat().st_size)],
+            warnings=[],
+            detected_language="ja",
+            translated=True,
+        )
+
+    manager = JobManager(settings, runner=runner)
+    manager.start()
+    try:
+        assert manager._asr_claim_limit == 2
+        params = JobParams(target_lang="zh", source_lang="ja")
+        long_job = manager.submit(params, tmp_path / "long.mp4", "long.mp4")
+        prefetch_job = manager.submit(params, tmp_path / "prefetch.mp4", "prefetch.mp4")
+        blocked_job = manager.submit(params, tmp_path / "blocked.mp4", "blocked.mp4")
+
+        assert long_started.wait(3.0)
+        assert prefetch_started.wait(3.0)
+        long_state = manager.store.get(long_job.id)
+        prefetch_state = manager.store.get(prefetch_job.id)
+        assert long_state.status == JobStatus.RUNNING
+        assert long_state.stage == Stage.TRANSCRIBING
+        assert prefetch_state.status == JobStatus.RUNNING
+        assert prefetch_state.stage == Stage.EXTRACTING
+        time.sleep(0.2)
+        assert manager.store.get(blocked_job.id).status == JobStatus.QUEUED
+
+        release.set()
+        for job_id in (long_job.id, prefetch_job.id, blocked_job.id):
+            _wait_for(
+                lambda jid=job_id: (
+                    job
+                    if (job := manager.store.get(jid)) and job.status == JobStatus.DONE
+                    else None
+                )
+            )
+    finally:
+        release.set()
+        manager.shutdown()

@@ -71,8 +71,8 @@
           <label class="vad-toggle">
             <input type="checkbox" id="vadFilter">
             <span>
-              <strong>跳过静音段（VAD）</strong>：识别更快，但背景音乐下的轻声对话可能被漏掉。
-              发现字幕缺句时请取消勾选后重试；当前默认关闭。
+              <strong>跳过静音段（VAD，保守预设）</strong>：默认只跳过明显静音，尽量保留轻声与开头对白，识别更快并减少静音段重复幻觉。
+              若背景音乐下的轻声仍被漏掉，请取消勾选后重试（改为完整识别）。
             </span>
           </label>
           <p class="hint">
@@ -153,7 +153,7 @@
 
               <section class="tune-group">
                 <h4>VAD 语音检测</h4>
-                <p class="tune-group-hint">仅在使用 Silero VAD 时生效（任务勾选“跳过静音段”或启用自动语种检测的 VAD）。</p>
+                <p class="tune-group-hint">仅在使用 Silero VAD 时生效（任务勾选“跳过静音段”或启用自动语种检测的 VAD）。默认保守预设：阈值 0.25、最短静音 2000ms、语音前后缓冲 800ms，宁可多留、避免误删。</p>
                 <div class="tune-grid">
                   <label class="tune-field">
                     <span class="tune-head">
@@ -411,7 +411,7 @@
         </div>
         <label class="vad-toggle">
           <input type="checkbox" id="editVadFilter">
-          <span><strong>跳过静音段（VAD）</strong>：识别更快，但可能漏掉背景音乐下的轻声对话。</span>
+          <span><strong>跳过静音段（VAD，保守预设）</strong>：默认只跳过明显静音、尽量保留轻声对白；取消勾选改为完整识别。</span>
         </label>
         <label class="vad-toggle">
           <input type="checkbox" id="editPreviewTranslation">

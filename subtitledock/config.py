@@ -64,9 +64,11 @@ class Settings(BaseSettings):
     asr_device: str = "auto"
     asr_compute_type: str = "auto"
     asr_beam_size: int = Field(default=5, ge=1, le=10)
-    # VAD speeds up long recordings but can drop quiet speech under music.
-    # Keep it off by default; it can still be enabled per job from the UI.
-    asr_vad_filter: bool = False
+    # Silero VAD is enabled by default with a conservative preset: only
+    # clearly silent or music-only spans are skipped, while quiet speech and
+    # lead-in dialogue are kept. It speeds up long recordings and reduces
+    # repeated hallucinations in silence. A job can still disable it per task.
+    asr_vad_filter: bool = True
     # Even when transcription keeps all audio (VAD off), detect the language
     # from speech-only audio. This avoids music intros being mistaken for a
     # spoken language (for example Japanese videos being detected as English).
@@ -82,9 +84,12 @@ class Settings(BaseSettings):
     asr_repetition_penalty: float = Field(default=1.0, ge=0.5, le=2.5)
     # 0 disables the n-gram restriction.
     asr_no_repeat_ngram_size: int = Field(default=0, ge=0, le=10)
-    asr_vad_threshold: float = Field(default=0.5, ge=0.05, le=0.95)
+    # Conservative Silero VAD preset: a low threshold keeps more quiet speech,
+    # only silences longer than 2s split a chunk, and 800ms padding protects
+    # softer words at the beginning and end of each speech region.
+    asr_vad_threshold: float = Field(default=0.25, ge=0.05, le=0.95)
     asr_vad_min_silence_ms: int = Field(default=2000, ge=100, le=10000)
-    asr_vad_speech_pad_ms: int = Field(default=400, ge=0, le=2000)
+    asr_vad_speech_pad_ms: int = Field(default=800, ge=0, le=2000)
     asr_language_detection_segments: int = Field(default=1, ge=1, le=10)
 
     # Translation (any OpenAI-compatible chat completion endpoint)
