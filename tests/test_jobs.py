@@ -1395,3 +1395,104 @@ def test_canceled_queued_job_can_restart_without_cache(settings, tmp_path):
     finally:
         release.set()
         manager.shutdown()
+
+
+def test_stage_lock_wait_is_excluded_from_elapsed_time(settings, tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from subtitledock import jobs as jobs_mod
+
+    settings.ensure_dirs()
+    clock = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
+
+    def fake_now_ms() -> str:
+        return clock[0].isoformat(timespec="milliseconds")
+
+    monkeypatch.setattr(jobs_mod, "utc_now_iso_ms", fake_now_ms)
+    input_file = tmp_path / "waiting.mp4"
+    input_file.write_bytes(b"source")
+    snapshots: list[dict[str, object]] = []
+
+    def runner(input_path, params_arg, settings_arg, work_dir, output_dir, report, check_cancel):
+        report(Stage.EXTRACTING, 2.0, waiting_for="extracting")
+        clock[0] += timedelta(seconds=3)
+        report(Stage.EXTRACTING, 2.0, waiting_for="")
+        report(Stage.TRANSLATING, 68.0, waiting_for="translating")
+        clock[0] += timedelta(seconds=2)
+        # A normal progress report during the wait must not end the pause.
+        report(Stage.TRANSLATING, 70.0)
+        clock[0] += timedelta(seconds=1)
+        report(Stage.TRANSLATING, 72.0, waiting_for="")
+        report(Stage.MUXING, 92.0, waiting_for="muxing")
+        clock[0] += timedelta(milliseconds=500)
+        out = output_dir / "out.srt"
+        out.write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n", encoding="utf-8")
+        return PipelineResult(
+            artifacts=[Artifact("out.srt", "subtitle", out.stat().st_size)],
+            warnings=[],
+            detected_language="ja",
+            translated=True,
+        )
+
+    manager = JobManager(settings, runner=runner)
+    manager.start()
+    try:
+        job = manager.submit(
+            JobParams(target_lang="zh", source_lang="ja"),
+            input_file,
+            "waiting.mp4",
+        )
+        # Inspect the persisted record while the job is still waiting inside
+        # its runner: paused time is closed waits only; the open wait start is
+        # exposed so clients can freeze their timer.
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            current = manager.store.get(job.id)
+            if current and current.waiting_for == "muxing":
+                snapshots.append(
+                    {
+                        "waiting_for": current.waiting_for,
+                        "waited_ms": current.waited_ms,
+                        "stage_waited_ms": current.stage_waited_ms,
+                        "wait_started_at": current.wait_started_at,
+                    }
+                )
+                break
+            time.sleep(0.01)
+        assert snapshots, "job never reported the muxing wait"
+        assert snapshots[0]["waiting_for"] == "muxing"
+        assert snapshots[0]["waited_ms"] == 6000
+        assert snapshots[0]["stage_waited_ms"] == 0
+        assert str(snapshots[0]["wait_started_at"]).startswith("2026-01-01T00:00:06.000")
+
+        done = _wait_for(
+            lambda: (
+                job_state
+                if (job_state := manager.store.get(job.id))
+                and job_state.status == JobStatus.DONE
+                else None
+            )
+        )
+        assert done.waiting_for is None
+        assert done.wait_started_at is None
+        assert done.waited_ms == 6500
+        assert done.stage_waited_ms == 500
+    finally:
+        manager.shutdown()
+
+
+def test_store_migrates_wait_timing_columns(settings):
+    import sqlite3
+
+    store = JobStore(settings.db_path)
+    store.initialize()
+    with sqlite3.connect(str(settings.db_path)) as conn:
+        for column in ("waited_ms", "stage_waited_ms", "wait_started_at"):
+            conn.execute(f"ALTER TABLE jobs DROP COLUMN {column}")
+        conn.commit()
+
+    migrated = JobStore(settings.db_path)
+    migrated.initialize()
+    with sqlite3.connect(str(settings.db_path)) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
+    assert {"waited_ms", "stage_waited_ms", "wait_started_at"} <= columns

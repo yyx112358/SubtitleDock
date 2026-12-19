@@ -1840,3 +1840,40 @@ def test_retry_canceled_job_endpoint_reuses_transcript(settings):
         assert done["status"] == "done", done
         assert attempts == 2
         assert client.post(f"/api/jobs/{job_id}/retry").status_code == 409
+
+
+def test_job_out_exposes_wait_timing_fields(settings, tmp_path):
+    from subtitledock.jobs import JobRecord, JobStore, job_options_key
+    from subtitledock.schemas import JobStatus, Stage
+
+    settings.ensure_dirs()
+    store = JobStore(settings.db_path)
+    store.initialize()
+    now = "2026-12-19T17:00:00+00:00"
+    params = JobParams(target_lang="zh", source_lang="ja")
+    store.create(
+        JobRecord(
+            id="waittiming01",
+            status=JobStatus.DONE,
+            stage=Stage.DONE,
+            progress=100.0,
+            input_name="video.mp4",
+            input_path=str(tmp_path / "video.mp4"),
+            params=params,
+            options_key=job_options_key(params),
+            created_at=now,
+            updated_at=now,
+            started_at=now,
+            stage_started_at=now,
+            finished_at="2026-12-19T17:00:20+00:00",
+            waited_ms=4500,
+            stage_waited_ms=1500,
+        )
+    )
+    manager = JobManager(settings, runner=lambda *args, **kwargs: None)
+    app = create_app(settings=settings, manager=manager)
+    with TestClient(app) as client:
+        job = client.get("/api/jobs/waittiming01").json()
+    assert job["waited_ms"] == 4500
+    assert job["stage_waited_ms"] == 1500
+    assert job["wait_started_at"] is None

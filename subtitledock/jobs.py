@@ -39,6 +39,26 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def utc_now_iso_ms() -> str:
+    """Millisecond-precision timestamp used for pause/wait accounting."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _iso_elapsed_ms(start_iso: str | None, end_iso: str | None) -> int:
+    if not start_iso or not end_iso:
+        return 0
+    try:
+        start = datetime.fromisoformat(start_iso)
+        end = datetime.fromisoformat(end_iso)
+    except ValueError:
+        return 0
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    return max(0, int((end - start).total_seconds() * 1000))
+
+
 def effective_output_mode(params: JobParams) -> str:
     """Normalize the output mode for display and deduplication."""
     if params.output_mode:
@@ -122,6 +142,13 @@ class JobRecord:
     latest_translation_end: float | None = None
     duration: float | None = None
     waiting_for: str | None = None
+    # Time spent paused waiting for another job's stage lock. ``waited_ms``
+    # accumulates closed waits across the whole job; ``stage_waited_ms`` is the
+    # same for the current stage; ``wait_started_at`` marks an in-progress wait
+    # (millisecond ISO) so clients can freeze elapsed timers.
+    waited_ms: int = 0
+    stage_waited_ms: int = 0
+    wait_started_at: str | None = None
     llm_prompt_tokens: int = 0
     llm_completion_tokens: int = 0
     llm_total_tokens: int = 0
@@ -184,6 +211,9 @@ class JobStore:
                         latest_translation_end REAL,
                         duration REAL,
                         waiting_for TEXT,
+                        waited_ms INTEGER NOT NULL DEFAULT 0,
+                        stage_waited_ms INTEGER NOT NULL DEFAULT 0,
+                        wait_started_at TEXT,
                         llm_prompt_tokens INTEGER NOT NULL DEFAULT 0,
                         llm_completion_tokens INTEGER NOT NULL DEFAULT 0,
                         llm_total_tokens INTEGER NOT NULL DEFAULT 0,
@@ -195,6 +225,19 @@ class JobStore:
                     )
                     """
                 )
+                existing_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()
+                }
+                if "waited_ms" not in existing_columns:
+                    conn.execute(
+                        "ALTER TABLE jobs ADD COLUMN waited_ms INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "stage_waited_ms" not in existing_columns:
+                    conn.execute(
+                        "ALTER TABLE jobs ADD COLUMN stage_waited_ms INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "wait_started_at" not in existing_columns:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN wait_started_at TEXT")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_jobs_dedupe "
                     "ON jobs(input_path, options_key, status)"
@@ -249,6 +292,9 @@ class JobStore:
             latest_translation_end=row["latest_translation_end"],
             duration=row["duration"],
             waiting_for=row["waiting_for"],
+            waited_ms=int(row["waited_ms"] or 0),
+            stage_waited_ms=int(row["stage_waited_ms"] or 0),
+            wait_started_at=row["wait_started_at"],
             llm_prompt_tokens=int(row["llm_prompt_tokens"] or 0),
             llm_completion_tokens=int(row["llm_completion_tokens"] or 0),
             llm_total_tokens=int(row["llm_total_tokens"] or 0),
@@ -292,6 +338,9 @@ class JobStore:
                 "latest_translation_end",
                 "duration",
                 "waiting_for",
+                "waited_ms",
+                "stage_waited_ms",
+                "wait_started_at",
                 "llm_prompt_tokens",
                 "llm_completion_tokens",
                 "llm_total_tokens",
@@ -333,6 +382,9 @@ class JobStore:
                 record.latest_translation_end,
                 record.duration,
                 record.waiting_for,
+                record.waited_ms,
+                record.stage_waited_ms,
+                record.wait_started_at,
                 record.llm_prompt_tokens,
                 record.llm_completion_tokens,
                 record.llm_total_tokens,
@@ -389,6 +441,9 @@ class JobStore:
             "latest_translation_end",
             "duration",
             "waiting_for",
+            "waited_ms",
+            "stage_waited_ms",
+            "wait_started_at",
             "output_mode_actual",
             "result_size",
             "result_mtime_ns",
@@ -607,7 +662,8 @@ class JobStore:
                         latest_source_text = NULL, latest_translation_text = NULL,
                         latest_start = NULL, latest_end = NULL,
                         latest_translation_start = NULL, latest_translation_end = NULL,
-                        waiting_for = NULL,
+                        waiting_for = NULL, waited_ms = 0, stage_waited_ms = 0,
+                        wait_started_at = NULL,
                         stage_started_at = NULL, started_at = NULL,
                         finished_at = NULL, updated_at = ?
                     WHERE status = ?
@@ -892,6 +948,9 @@ class JobManager:
                     latest_translation_start=None,
                     latest_translation_end=None,
                     waiting_for=None,
+                    waited_ms=0,
+                    stage_waited_ms=0,
+                    wait_started_at=None,
                     llm_prompt_tokens=0,
                     llm_completion_tokens=0,
                     llm_total_tokens=0,
@@ -1286,6 +1345,9 @@ class JobManager:
                 latest_translation_start=None,
                 latest_translation_end=None,
                 waiting_for=None,
+                waited_ms=0,
+                stage_waited_ms=0,
+                wait_started_at=None,
                 llm_prompt_tokens=0,
                 llm_completion_tokens=0,
                 llm_total_tokens=0,
@@ -1346,6 +1408,9 @@ class JobManager:
                 latest_translation_start=None,
                 latest_translation_end=None,
                 waiting_for=None,
+                waited_ms=0,
+                stage_waited_ms=0,
+                wait_started_at=None,
                 llm_prompt_tokens=0,
                 llm_completion_tokens=0,
                 llm_total_tokens=0,
@@ -1706,6 +1771,9 @@ class JobManager:
                     status=JobStatus.RUNNING,
                     stage=Stage.TRANSCRIBING if reused_transcript else Stage.PROBING,
                     progress=65.0 if reused_transcript else 1.0,
+                    waited_ms=0,
+                    stage_waited_ms=0,
+                    wait_started_at=None,
                     started_at=started_at,
                     stage_started_at=started_at,
                     error=None,
@@ -1722,25 +1790,61 @@ class JobManager:
         output_dir = self.settings.output_dir / job_id
 
         current_stage = Stage.PROBING.value
+        waited_ms = int(record.waited_ms or 0)
+        stage_waited_ms = int(record.stage_waited_ms or 0)
+        waiting_now = record.waiting_for
+        wait_started_at = record.wait_started_at
 
         def report(stage: Stage | str, progress: float, **details: object) -> None:
-            nonlocal current_stage
+            nonlocal current_stage, waited_ms, stage_waited_ms
+            nonlocal waiting_now, wait_started_at
             value = float(progress)
             value = max(0.0, min(100.0, value))
             stage_key = stage.value if isinstance(stage, Enum) else stage
             fields: dict[str, object] = {"stage": stage, "progress": value}
-            if stage_key != current_stage:
+            new_stage = stage_key != current_stage
+            explicit_wait = "waiting_for" in details
+            if explicit_wait:
+                raw_waiting = details["waiting_for"]
+                next_waiting = str(raw_waiting).strip() if raw_waiting else None
+            elif new_stage:
+                next_waiting = None
+            else:
+                next_waiting = waiting_now
+            now_ms = (
+                utc_now_iso_ms()
+                if new_stage or next_waiting != waiting_now
+                else None
+            )
+            if new_stage:
+                # Leaving a stage closes any wait that belonged to the old one.
+                if waiting_now and wait_started_at and now_ms:
+                    waited_ms += _iso_elapsed_ms(wait_started_at, now_ms)
+                waiting_now = None
+                wait_started_at = None
+                stage_waited_ms = 0
                 fields["stage_started_at"] = utc_now_iso()
                 current_stage = stage_key
-                if "waiting_for" not in details:
-                    fields["waiting_for"] = None
+                fields["waiting_for"] = None
                 if stage_key not in _ASR_STAGE_KEYS:
                     # ASR is finished: let the next queued job use the GPU
                     # slot while this job continues translating/rendering.
                     self._release_asr_claim(job_id)
-            if "waiting_for" in details:
-                raw_waiting = details["waiting_for"]
-                fields["waiting_for"] = str(raw_waiting) if raw_waiting else None
+            if next_waiting != waiting_now:
+                if waiting_now and wait_started_at and now_ms:
+                    delta = _iso_elapsed_ms(wait_started_at, now_ms)
+                    waited_ms += delta
+                    stage_waited_ms += delta
+                waiting_now = next_waiting
+                wait_started_at = (
+                    now_ms or utc_now_iso_ms() if waiting_now else None
+                )
+                fields["waiting_for"] = waiting_now
+            elif explicit_wait:
+                fields["waiting_for"] = waiting_now
+            fields["waited_ms"] = waited_ms
+            fields["stage_waited_ms"] = stage_waited_ms
+            fields["wait_started_at"] = wait_started_at
             for token_key in (
                 "llm_prompt_tokens",
                 "llm_completion_tokens",
@@ -1772,6 +1876,23 @@ class JobManager:
             if event.is_set():
                 raise JobCancelled()
 
+        def settle_wait_fields() -> dict[str, object]:
+            """Close an in-progress wait so final elapsed time excludes it."""
+            nonlocal waited_ms, stage_waited_ms, waiting_now, wait_started_at
+            if waiting_now:
+                now_ms = utc_now_iso_ms()
+                if wait_started_at:
+                    delta = _iso_elapsed_ms(wait_started_at, now_ms)
+                    waited_ms += delta
+                    stage_waited_ms += delta
+                waiting_now = None
+                wait_started_at = None
+            return {
+                "waited_ms": waited_ms,
+                "stage_waited_ms": stage_waited_ms,
+                "wait_started_at": None,
+            }
+
         preserve_upload = False
         try:
             while True:
@@ -1782,6 +1903,10 @@ class JobManager:
                     event = self._events.setdefault(job_id, threading.Event())
                 active_params = record.params
                 current_stage = Stage.PROBING.value
+                waited_ms = int(record.waited_ms or 0)
+                stage_waited_ms = int(record.stage_waited_ms or 0)
+                waiting_now = record.waiting_for
+                wait_started_at = record.wait_started_at
 
                 def check_cancel() -> None:
                     if event.is_set():
@@ -1852,6 +1977,7 @@ class JobManager:
                         detected_language=result.detected_language,
                         translated=result.translated,
                         waiting_for=None,
+                        **settle_wait_fields(),
                         llm_prompt_tokens=max(0, int(result.llm_prompt_tokens)),
                         llm_completion_tokens=max(0, int(result.llm_completion_tokens)),
                         llm_total_tokens=max(0, int(result.llm_total_tokens)),
@@ -1880,12 +2006,16 @@ class JobManager:
                         self._restart_flags.discard(job_id)
                         changes = param_change_scopes(active_params, latest.params)
                         self._invalidate_work_cache(job_id, changes)
+                        settled = settle_wait_fields()
                         self.store.update(
                             job_id,
                             status=JobStatus.RUNNING,
                             stage=Stage.PROBING,
                             progress=0.0,
                             waiting_for=None,
+                            waited_ms=settled["waited_ms"],
+                            stage_waited_ms=0,
+                            wait_started_at=None,
                             error=None,
                             stage_started_at=utc_now_iso(),
                         )
@@ -1904,6 +2034,7 @@ class JobManager:
                     status=JobStatus.SKIPPED,
                     stage=Stage.SKIPPED,
                     waiting_for=None,
+                    **settle_wait_fields(),
                     finished_at=utc_now_iso(),
                     error=None,
                 )
@@ -1917,6 +2048,7 @@ class JobManager:
                     status=JobStatus.CANCELED,
                     stage=Stage.CANCELED,
                     waiting_for=None,
+                    **settle_wait_fields(),
                     finished_at=utc_now_iso(),
                     error=None,
                 )
@@ -1932,6 +2064,7 @@ class JobManager:
                 status=JobStatus.FAILED,
                 stage=Stage.FAILED,
                 waiting_for=None,
+                **settle_wait_fields(),
                 error=self._format_error(exc),
                 finished_at=utc_now_iso(),
             )

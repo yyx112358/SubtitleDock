@@ -267,28 +267,53 @@ function formatDuration(milliseconds) {
   return `${seconds}秒`;
 }
 
-function makeTimer(startIso, endIso) {
+function timerElapsedMs(node, now) {
+  const start = Date.parse(node.dataset.start);
+  if (Number.isNaN(start)) return NaN;
+  const fixedEnd = node.dataset.end ? Date.parse(node.dataset.end) : NaN;
+  let end = Number.isNaN(fixedEnd) ? now : fixedEnd;
+  const pauseStart = node.dataset.pauseStart ? Date.parse(node.dataset.pauseStart) : NaN;
+  if (Number.isNaN(fixedEnd) && !Number.isNaN(pauseStart)) {
+    // Waiting for another job's stage lock: freeze the timer instead of
+    // counting paused time.
+    end = Math.min(end, pauseStart);
+  }
+  const paused = Math.max(0, Number(node.dataset.pausedMs) || 0);
+  return Math.max(0, end - start - paused);
+}
+
+function setTimerData(node, startIso, endIso, pausedMs, pauseStartIso) {
+  node.dataset.start = startIso;
+  if (endIso) node.dataset.end = endIso;
+  else delete node.dataset.end;
+  node.dataset.pausedMs = String(Math.max(0, Math.round(Number(pausedMs) || 0)));
+  if (pauseStartIso) node.dataset.pauseStart = pauseStartIso;
+  else delete node.dataset.pauseStart;
+}
+
+function updateTimerNode(node, now) {
+  const value = timerElapsedMs(node, now);
+  node.textContent = Number.isNaN(value) ? "—" : formatDuration(value);
+}
+
+function makeTimer(startIso, endIso, options = {}) {
   const span = el("span", "metric-value timer");
-  span.dataset.start = startIso;
-  if (endIso) span.dataset.end = endIso;
-  const start = Date.parse(startIso);
-  const end = endIso ? Date.parse(endIso) : Date.now();
-  span.textContent = Number.isNaN(start)
-    ? "—"
-    : formatDuration(Math.max(0, end - start));
+  if (options.role) span.dataset.role = options.role;
+  setTimerData(
+    span,
+    startIso,
+    endIso || "",
+    options.pausedMs || 0,
+    options.pauseStartIso || ""
+  );
+  updateTimerNode(span, Date.now());
   return span;
 }
 
 function updateTimers() {
   const now = Date.now();
   document.querySelectorAll(".timer[data-start]").forEach((node) => {
-    const start = Date.parse(node.dataset.start);
-    if (Number.isNaN(start)) {
-      node.textContent = "—";
-      return;
-    }
-    const end = node.dataset.end ? Date.parse(node.dataset.end) : now;
-    node.textContent = formatDuration(Math.max(0, end - start));
+    updateTimerNode(node, now);
   });
   for (const job of lastJobsSnapshot) {
     if (job.status !== "running") continue;
@@ -446,7 +471,7 @@ function updateJobProgressDetail(card, job, now) {
 
   if (job.waiting_for) {
     const waitLabel = STAGE_LABELS[job.waiting_for] || job.waiting_for;
-    add(`等待其他任务完成「${waitLabel}」，轮到后自动继续`, "waiting");
+    add(`等待其他任务完成「${waitLabel}」（暂停计时，轮到后自动继续）`, "waiting");
     return;
   }
 
@@ -1793,17 +1818,37 @@ function renderJob(job, queueRank) {
   if (job.started_at) {
     const endIso = job.finished_at || (isRunning ? "" : new Date().toISOString());
     const elapsed = el("div", "metric");
+    const elapsedLabel = el(
+      "span",
+      "metric-label",
+      isRunning ? (job.waiting_for ? "已用时间（暂停计时）" : "已用时间") : "处理时间"
+    );
+    elapsedLabel.dataset.role = "elapsed-label";
     elapsed.append(
-      el("span", "metric-label", isRunning ? "已用时间" : "处理时间"),
-      makeTimer(job.started_at, endIso)
+      elapsedLabel,
+      makeTimer(job.started_at, endIso, {
+        pausedMs: job.waited_ms,
+        pauseStartIso: isRunning ? job.wait_started_at || "" : "",
+        role: "elapsed-timer",
+      })
     );
     metrics.append(elapsed);
   }
   if (isRunning && job.stage_started_at) {
     const stageElapsed = el("div", "metric");
+    const stageLabel = el(
+      "span",
+      "metric-label",
+      job.waiting_for ? "当前阶段用时（暂停计时）" : "当前阶段用时"
+    );
+    stageLabel.dataset.role = "stage-label";
     stageElapsed.append(
-      el("span", "metric-label", "当前阶段用时"),
-      makeTimer(job.stage_started_at, "")
+      stageLabel,
+      makeTimer(job.stage_started_at, "", {
+        pausedMs: job.stage_waited_ms,
+        pauseStartIso: job.wait_started_at || "",
+        role: "stage-timer",
+      })
     );
     metrics.append(stageElapsed);
   }
@@ -1943,9 +1988,51 @@ function renderJob(job, queueRank) {
   return card;
 }
 
+function syncJobTimers(card, job, now) {
+  const isRunning = job.status === "running";
+  const endIso = job.finished_at || (isRunning ? "" : new Date().toISOString());
+  const elapsed = card.querySelector('[data-role="elapsed-timer"]');
+  if (elapsed && job.started_at) {
+    setTimerData(
+      elapsed,
+      job.started_at,
+      endIso,
+      job.waited_ms,
+      isRunning ? job.wait_started_at || "" : ""
+    );
+    updateTimerNode(elapsed, now);
+  }
+  const elapsedLabel = card.querySelector('[data-role="elapsed-label"]');
+  if (elapsedLabel) {
+    elapsedLabel.textContent = !isRunning
+      ? "处理时间"
+      : job.waiting_for
+        ? "已用时间（暂停计时）"
+        : "已用时间";
+  }
+  const stage = card.querySelector('[data-role="stage-timer"]');
+  if (stage && isRunning && job.stage_started_at) {
+    setTimerData(
+      stage,
+      job.stage_started_at,
+      "",
+      job.stage_waited_ms,
+      job.wait_started_at || ""
+    );
+    updateTimerNode(stage, now);
+  }
+  const stageLabel = card.querySelector('[data-role="stage-label"]');
+  if (stageLabel) {
+    stageLabel.textContent = job.waiting_for
+      ? "当前阶段用时（暂停计时）"
+      : "当前阶段用时";
+  }
+}
+
 function updateLiveJob(job) {
   const card = document.querySelector(`.job[data-job-id="${job.id}"]`);
   if (!card) return;
+  syncJobTimers(card, job, Date.now());
   const fill = card.querySelector('[data-role="progress-fill"]');
   if (fill) {
     fill.style.width = `${Math.max(0, Math.min(100, Number(job.progress) || 0))}%`;

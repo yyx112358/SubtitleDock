@@ -202,6 +202,12 @@ class JobOut(BaseModel):
     # Set while the job is waiting for another job to finish the same heavy
     # stage (extracting / transcribing / translating / muxing).
     waiting_for: str | None = None
+    # Paused time excluded from elapsed/processing timers: total closed wait
+    # for the whole job, closed wait in the current stage, and the start of an
+    # in-progress wait (millisecond ISO timestamp).
+    waited_ms: int = 0
+    stage_waited_ms: int = 0
+    wait_started_at: str | None = None
     llm_prompt_tokens: int = 0
     llm_completion_tokens: int = 0
     llm_total_tokens: int = 0
