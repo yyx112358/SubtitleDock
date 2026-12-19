@@ -1698,6 +1698,11 @@ function renderJob(job, queueRank) {
   if (job.status === "queued" && queueRank) {
     meta.append(el("span", "pill queue-rank", `排队第 ${queueRank} 位`));
   }
+  if (job.status === "queued" && Number(job.progress) >= 65) {
+    const reused = el("span", "pill", "已复用识别结果，待翻译");
+    reused.title = "该任务不需要重新进行语音识别，开始后直接从翻译阶段继续";
+    meta.append(reused);
+  }
   if (job.detected_language) meta.append(el("span", "pill", `检测到 ${job.detected_language}`));
   meta.append(el("span", "", `创建于 ${formatTime(job.created_at)}`));
   titleWrap.append(meta);

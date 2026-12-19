@@ -23,7 +23,7 @@ from .errors import JobActiveError, JobCancelled, JobRestart, SubtitleDockError
 from .files import safe_output_stem
 from .media import find_existing_target_subtitles
 from .nas import is_cifs_mounted
-from .pipeline import _asr_signature, run_pipeline
+from .pipeline import _asr_signature, _load_cached_transcript, run_pipeline
 from .schemas import (
     TERMINAL_STATUSES,
     JobParams,
@@ -583,6 +583,13 @@ class JobStore:
         return cursor.rowcount
 
 
+_ASR_STAGE_KEYS = {
+    Stage.PROBING.value,
+    Stage.EXTRACTING.value,
+    Stage.TRANSCRIBING.value,
+}
+
+
 class _JobQueue:
     """Thread-safe FIFO queue that supports promoting a waiting job to the front."""
 
@@ -596,7 +603,7 @@ class _JobQueue:
             if item not in self._items:
                 self._items.append(item)
                 self._unfinished += 1
-                self._cond.notify()
+                self._cond.notify_all()
 
     def get(self, timeout: float | None = None) -> str:
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -610,6 +617,35 @@ class _JobQueue:
                     raise queue.Empty
                 self._cond.wait(remaining)
             return self._items.pop(0)
+
+    def get_runnable(
+        self, predicate: Callable[[str], bool], timeout: float | None = None
+    ) -> str:
+        """Pop the first waiting item accepted by ``predicate``.
+
+        Items rejected by the predicate keep their queue position, so a job
+        that cannot start yet (for example one waiting for the serialized ASR
+        slot) never blocks jobs that can run immediately.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._cond:
+            while True:
+                for index, item in enumerate(self._items):
+                    if predicate(item):
+                        found = self._items.pop(index)
+                        self._cond.notify_all()
+                        return found
+                if deadline is None:
+                    self._cond.wait()
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise queue.Empty
+                self._cond.wait(remaining)
+
+    def wake(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
 
     def task_done(self) -> None:
         with self._cond:
@@ -625,6 +661,7 @@ class _JobQueue:
                 return False
             if self._unfinished > 0:
                 self._unfinished -= 1
+            self._cond.notify_all()
             return True
 
     def promote(self, item: str) -> bool:
@@ -636,7 +673,7 @@ class _JobQueue:
                 return False
             if index > 0:
                 self._items.insert(0, self._items.pop(index))
-                self._cond.notify()
+            self._cond.notify_all()
             return True
 
     def position(self, item: str) -> int | None:
@@ -667,6 +704,12 @@ class JobManager:
         self._events: dict[str, threading.Event] = {}
         self._restart_flags: set[str] = set()
         self._skip_flags: set[str] = set()
+        # Only one job at a time may occupy the serialized ASR stage. Jobs
+        # that can reuse a cached transcript skip that claim and run right
+        # away; jobs that need ASR are deferred until the claim is free.
+        self._asr_claim_lock = threading.RLock()
+        self._asr_claim_owner: str | None = None
+        self._needs_asr_cache: dict[str, bool] = {}
         self._state_lock = threading.RLock()
         self._stop = threading.Event()
         self._nas_ready = threading.Event()
@@ -1164,6 +1207,7 @@ class JobManager:
                 return self.store.get(job_id), "restart"
             if record.status == JobStatus.QUEUED:
                 self.store.update(job_id, params=params, options_key=key)
+                self._forget_job_schedule(job_id)
                 return self.store.get(job_id), "updated"
             if record.status == JobStatus.DONE and changes <= {"preview"}:
                 # Preview is only a live aid while ASR runs; it does not change
@@ -1210,6 +1254,7 @@ class JobManager:
                 self._events[job_id] = event
             else:
                 event.clear()
+            self._forget_job_schedule(job_id)
             self._queue.put(job_id)
             return self.store.get(job_id), "queued"
 
@@ -1234,7 +1279,9 @@ class JobManager:
                 job_id,
                 status=JobStatus.QUEUED,
                 stage=Stage.QUEUED,
-                progress=0.0,
+                # Keep the progress reached before failure when the transcript
+                # is reused, so a resumed job does not drop back to 0%.
+                progress=65.0 if reused else 0.0,
                 error=None,
                 warnings=[],
                 artifacts=[],
@@ -1267,7 +1314,11 @@ class JobManager:
                 self._events[job_id] = event
             else:
                 event.clear()
+            with self._asr_claim_lock:
+                self._needs_asr_cache[job_id] = not reused
             self._queue.put(job_id)
+            if reused:
+                self._queue.promote(job_id)
             return self.store.get(job_id), "queued", reused
 
     def retry_failed_jobs(self) -> tuple[int, int, int]:
@@ -1500,6 +1551,54 @@ class JobManager:
         self._remove_upload_copy(record.input_path)
 
     # -- worker -------------------------------------------------------------
+    def _has_reusable_transcript(self, record: JobRecord) -> bool:
+        cache_path = self.settings.work_dir / record.id / "transcript.json"
+        if not cache_path.is_file():
+            return False
+        model_name = (record.params.model or self.settings.asr_model).strip()
+        if not model_name:
+            return False
+        try:
+            signature = _asr_signature(model_name, record.params, self.settings)
+        except Exception:  # noqa: BLE001 - treat as cache miss
+            return False
+        return _load_cached_transcript(cache_path, model_name, signature) is not None
+
+    def _job_needs_asr_slot(self, job_id: str) -> bool:
+        with self._asr_claim_lock:
+            cached = self._needs_asr_cache.get(job_id)
+            if cached is not None:
+                return cached
+            record = self.store.get(job_id)
+            if record is None or record.status != JobStatus.QUEUED:
+                needs = False
+            else:
+                needs = not self._has_reusable_transcript(record)
+            self._needs_asr_cache[job_id] = needs
+            return needs
+
+    def _can_start_job(self, job_id: str) -> bool:
+        if not self._job_needs_asr_slot(job_id):
+            return True
+        with self._asr_claim_lock:
+            if self._asr_claim_owner is not None:
+                return False
+            self._asr_claim_owner = job_id
+            return True
+
+    def _release_asr_claim(self, job_id: str) -> None:
+        released = False
+        with self._asr_claim_lock:
+            if self._asr_claim_owner == job_id:
+                self._asr_claim_owner = None
+                released = True
+        if released:
+            self._queue.wake()
+
+    def _forget_job_schedule(self, job_id: str) -> None:
+        with self._asr_claim_lock:
+            self._needs_asr_cache.pop(job_id, None)
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             if not self._nas_ready.wait(timeout=0.25):
@@ -1513,7 +1612,7 @@ class JobManager:
                         self.recover_rebased_failed_jobs()
                         self._recovery_done.set()
             try:
-                job_id = self._queue.get(timeout=0.25)
+                job_id = self._queue.get_runnable(self._can_start_job, timeout=0.5)
             except queue.Empty:
                 continue
             try:
@@ -1521,6 +1620,8 @@ class JobManager:
             except Exception:  # noqa: BLE001
                 logger.exception("Unexpected worker error for job %s", job_id)
             finally:
+                self._release_asr_claim(job_id)
+                self._forget_job_schedule(job_id)
                 self._queue.task_done()
 
     def _run_job(self, job_id: str) -> None:
@@ -1545,11 +1646,12 @@ class JobManager:
                 canceled_before_start = record.input_path
             else:
                 started_at = utc_now_iso()
+                reused_transcript = self._has_reusable_transcript(record)
                 self.store.update(
                     job_id,
                     status=JobStatus.RUNNING,
-                    stage=Stage.PROBING,
-                    progress=1.0,
+                    stage=Stage.TRANSCRIBING if reused_transcript else Stage.PROBING,
+                    progress=65.0 if reused_transcript else 1.0,
                     started_at=started_at,
                     stage_started_at=started_at,
                     error=None,
@@ -1578,6 +1680,10 @@ class JobManager:
                 current_stage = stage_key
                 if "waiting_for" not in details:
                     fields["waiting_for"] = None
+                if stage_key not in _ASR_STAGE_KEYS:
+                    # ASR is finished: let the next queued job use the GPU
+                    # slot while this job continues translating/rendering.
+                    self._release_asr_claim(job_id)
             if "waiting_for" in details:
                 raw_waiting = details["waiting_for"]
                 fields["waiting_for"] = str(raw_waiting) if raw_waiting else None

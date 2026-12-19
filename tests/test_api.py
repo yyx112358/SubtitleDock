@@ -496,7 +496,9 @@ def test_running_jobs_sorted_by_progress_desc(settings):
     both = threading.Event()
 
     def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
-        report(Stage.TRANSCRIBING, progress[input_path.name])
+        # Report a stage past ASR so both jobs can run at once without
+        # competing for the serialized speech-recognition slot.
+        report(Stage.TRANSLATING, progress[input_path.name])
         with lock:
             started.append(input_path.name)
             if len(started) >= 2:

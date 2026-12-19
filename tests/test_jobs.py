@@ -177,6 +177,9 @@ def test_manager_runs_multiple_jobs_concurrently(settings, tmp_path):
     barrier = threading.Barrier(2, timeout=4.0)
 
     def parallel_runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        # Moving past the ASR phases releases the serialized recognition slot
+        # so a second worker may start the other job.
+        report(Stage.TRANSLATING, 60.0)
         barrier.wait()
         report(Stage.RENDERING, 80.0)
         check_cancel()
@@ -979,7 +982,8 @@ def test_retry_failed_job_reuses_transcript_and_checkpoints(settings, tmp_path):
         assert reused is True
         assert retried is not None and retried.status == JobStatus.QUEUED
         assert retried.error is None
-        assert retried.progress == 0.0
+        # Reusing the transcript keeps the progress already earned by ASR.
+        assert retried.progress == 65.0
         done = _wait_for(
             lambda: (
                 job
@@ -995,4 +999,131 @@ def test_retry_failed_job_reuses_transcript_and_checkpoints(settings, tmp_path):
         _, action, _ = manager.retry_failed_job("missing")
         assert action == "missing"
     finally:
+        manager.shutdown()
+
+
+def test_retried_job_with_cached_transcript_runs_while_asr_slot_busy(settings, tmp_path):
+    from subtitledock.pipeline import _asr_signature
+
+    settings.ensure_dirs()
+    settings.max_concurrent_jobs = 2
+    for name in ("long.mp4", "waiting.mp4", "cached.mp4"):
+        (tmp_path / name).write_bytes(b"source")
+
+    long_started = threading.Event()
+    release_long = threading.Event()
+    cached_ran = threading.Event()
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        name = input_path.name
+        if name == "long.mp4":
+            report(Stage.TRANSCRIBING, 20.0)
+            long_started.set()
+            while not release_long.is_set():
+                check_cancel()
+                time.sleep(0.01)
+        elif name == "cached.mp4":
+            assert (work_dir / "transcript.json").is_file()
+            cached_ran.set()
+        report(Stage.TRANSLATING, 72.0)
+        out = output_dir / "out.srt"
+        out.write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n", encoding="utf-8")
+        return PipelineResult(
+            artifacts=[Artifact("out.srt", "subtitle", out.stat().st_size)],
+            warnings=[],
+            detected_language="ja",
+            translated=True,
+        )
+
+    manager = JobManager(settings, runner=runner)
+    manager.start()
+    try:
+        long_job = manager.submit(
+            JobParams(target_lang="zh", source_lang="ja"),
+            tmp_path / "long.mp4",
+            "long.mp4",
+        )
+        waiting_job = manager.submit(
+            JobParams(target_lang="zh", source_lang="ja"),
+            tmp_path / "waiting.mp4",
+            "waiting.mp4",
+        )
+        assert long_started.wait(3.0)
+
+        # The second worker must not start another ASR job while long.mp4 owns
+        # the recognition slot; waiting.mp4 stays queued instead of hogging it.
+        time.sleep(0.2)
+        assert manager.store.get(long_job.id).status == JobStatus.RUNNING
+        assert manager.store.get(waiting_job.id).status == JobStatus.QUEUED
+
+        # Fabricate a failed job whose transcript cache was preserved at failure.
+        cached_input = tmp_path / "cached.mp4"
+        params = JobParams(target_lang="zh", source_lang="ja")
+        now = utc_now_iso()
+        job_id = "cached01"
+        stat = cached_input.stat()
+        manager.store.create(
+            JobRecord(
+                id=job_id,
+                status=JobStatus.FAILED,
+                stage=Stage.FAILED,
+                progress=55.0,
+                input_name="cached.mp4",
+                input_path=str(cached_input),
+                params=params,
+                input_size=stat.st_size,
+                input_mtime_ns=stat.st_mtime_ns,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        retry_dir = settings.output_dir / job_id / "retry"
+        retry_dir.mkdir(parents=True, exist_ok=True)
+        model_name = (params.model or settings.asr_model).strip()
+        signature = _asr_signature(model_name, params, settings)
+        (retry_dir / "transcript.json").write_text(
+            json.dumps(
+                {
+                    "input": "cached.mp4",
+                    "model": model_name,
+                    "detected_language": "ja",
+                    "language_probability": 0.9,
+                    "duration": 1.0,
+                    "segments": [
+                        {"start": 0.0, "end": 1.0, "text": "こんにちは", "words": []}
+                    ],
+                    "asr_signature": signature,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        retried, action, reused = manager.retry_failed_job(job_id)
+        assert action == "queued" and reused is True
+        assert retried.progress == 65.0
+        # The cached-transcript job bypasses the busy ASR slot and completes
+        # while long.mp4 is still transcribing.
+        assert cached_ran.wait(3.0)
+        done = _wait_for(
+            lambda: (
+                job
+                if (job := manager.store.get(job_id)) and job.status == JobStatus.DONE
+                else None
+            )
+        )
+        assert done.progress == 100.0
+        assert manager.store.get(long_job.id).status == JobStatus.RUNNING
+        assert manager.store.get(waiting_job.id).status == JobStatus.QUEUED
+
+        release_long.set()
+        for job_id in (long_job.id, waiting_job.id):
+            _wait_for(
+                lambda jid=job_id: (
+                    job
+                    if (job := manager.store.get(jid)) and job.status == JobStatus.DONE
+                    else None
+                )
+            )
+    finally:
+        release_long.set()
         manager.shutdown()

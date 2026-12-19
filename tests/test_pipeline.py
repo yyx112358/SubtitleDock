@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 import threading
 import time
@@ -804,3 +805,84 @@ def test_pipeline_replace_works_for_mkv_and_keeps_existing_subtitle_tracks(
         lambda: None,
     )
     assert probe_media(video).subtitle_streams == original_info.subtitle_streams + 1
+
+
+@requires_ffmpeg
+def test_pipeline_reuses_cached_transcript_without_extraction_or_asr(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    def fail_extract(*args, **kwargs):
+        raise AssertionError("extract_audio must be skipped when a transcript is cached")
+
+    def fail_transcribe(*args, **kwargs):
+        raise AssertionError("transcribe_audio must be skipped when a transcript is cached")
+
+    class FakeTranslator:
+        def __init__(self, settings_arg):
+            self.warnings = []
+            self.usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "requests": 1}
+
+        def translate(self, cues, **kwargs):
+            kwargs["progress_cb"](1.0)
+            kwargs["cancel_check"]()
+            return [replace(cue, text="你好，世界", lines=[]) for cue in cues]
+
+    monkeypatch.setattr(pipeline, "extract_audio", fail_extract)
+    monkeypatch.setattr(pipeline, "transcribe_audio", fail_transcribe)
+    monkeypatch.setattr(pipeline, "LLMTranslator", FakeTranslator)
+
+    work_dir = tmp_path / "work"
+    output_dir = tmp_path / "out"
+    work_dir.mkdir()
+    params = JobParams(target_lang="zh", source_lang="ja")
+    model_name = (params.model or settings.asr_model).strip()
+    signature = pipeline._asr_signature(model_name, params, settings)
+    (work_dir / "transcript.json").write_text(
+        json.dumps(
+            {
+                "input": sample_video.name,
+                "model": model_name,
+                "detected_language": "ja",
+                "language_probability": 0.95,
+                "duration": 2.0,
+                "segments": [
+                    {"start": 0.0, "end": 1.0, "text": "こんにちは", "words": []},
+                    {"start": 1.0, "end": 2.0, "text": "世界", "words": []},
+                ],
+                "asr_signature": signature,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (work_dir / "transcript.signature").write_text(signature, encoding="utf-8")
+
+    reports: list[tuple[Stage, float]] = []
+
+    def report(stage, progress, **details):
+        reports.append((stage, progress))
+
+    result = pipeline.run_pipeline(
+        sample_video,
+        params,
+        settings,
+        work_dir,
+        output_dir,
+        report,
+        lambda: None,
+    )
+
+    assert result.translated is True
+    assert result.detected_language == "ja"
+    assert result.llm_total_tokens == 15
+    srt = output_dir / "sample video.zh.srt"
+    assert srt.is_file() and "你好，世界" in srt.read_text(encoding="utf-8")
+    stages = [stage for stage, _ in reports]
+    assert Stage.EXTRACTING not in stages
+    assert Stage.TRANSCRIBING in stages
+    assert Stage.TRANSLATING in stages
+    progress_values = [progress for _, progress in reports]
+    assert progress_values == sorted(progress_values)
+    # Resume starts at the end of ASR instead of dropping back to low progress.
+    assert min(progress_values) >= 65.0
+    assert not (work_dir / "audio16k.wav").exists()

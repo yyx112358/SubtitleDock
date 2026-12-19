@@ -399,17 +399,51 @@ def run_pipeline(
         report(stage, max(0.0, min(100.0, float(progress))), **details)
 
     cancel_check()
-    emit(Stage.PROBING, 1.0)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    model_name = (params.model or settings.asr_model).strip()
+    if not model_name:
+        raise PipelineError("未配置语音识别模型（ASR_MODEL 或任务的 model 参数）。")
+    source_setting = None if params.source_lang == "auto" else params.source_lang
+    target_lang = params.target_lang
+
+    # Detect a reusable transcript before emitting low progress or extracting
+    # audio: a retried job (or a restart between ASR and translation) jumps
+    # straight to its saved transcript and only runs translation/rendering.
+    asr_signature = _asr_signature(model_name, params, settings)
+    cache_path = work_dir / "transcript.json"
+    signature_path = work_dir / "transcript.signature"
+    cached_signature = ""
+    if signature_path.is_file():
+        try:
+            cached_signature = signature_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            cached_signature = ""
+    transcript = _load_cached_transcript(cache_path, model_name, asr_signature)
+    if transcript is None and cached_signature and cached_signature != asr_signature:
+        # ASR options changed: old partial recognition and translation
+        # checkpoints belong to a different transcript.
+        for stale in (
+            cache_path,
+            work_dir / "asr_checkpoint.jsonl",
+            work_dir / "translate_checkpoint.json",
+        ):
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+    reused_transcript = transcript is not None
+
+    if not reused_transcript:
+        emit(Stage.PROBING, 1.0)
     media = probe_media(input_path)
     if not media.has_audio:
         raise PipelineError("该文件没有音频轨道，无法生成字幕。")
-    if media.duration > 0:
+    if media.duration > 0 and not reused_transcript:
         emit(Stage.PROBING, 1.0, duration=float(media.duration))
     if media.duration <= 0:
         warnings.append("未能读取媒体时长，识别进度可能不准确。")
-
-    work_dir.mkdir(parents=True, exist_ok=True)
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     cancel_check()
     audio_path = work_dir / "audio16k.wav"
@@ -417,32 +451,25 @@ def run_pipeline(
     def on_extract_progress(fraction: float) -> None:
         emit(Stage.EXTRACTING, 2.0 + 10.0 * max(0.0, min(1.0, fraction)))
 
-    if _audio_usable(audio_path, media.duration):
-        emit(Stage.EXTRACTING, 12.0)
-    else:
-        with _exclusive_stage(
-            Stage.EXTRACTING,
-            cancel_check,
-            lambda: emit(Stage.EXTRACTING, 2.0, waiting_for=Stage.EXTRACTING.value),
-        ):
-            emit(Stage.EXTRACTING, 2.0, waiting_for="")
-            extract_audio(
-                input_path,
-                audio_path,
-                media.audio_stream_index,
-                duration=media.duration,
-                progress_cb=on_extract_progress,
-                cancel_check=cancel_check,
-            )
-        emit(Stage.EXTRACTING, 12.0)
-
-    cancel_check()
-    model_name = (params.model or settings.asr_model).strip()
-    if not model_name:
-        raise PipelineError("未配置语音识别模型（ASR_MODEL 或任务的 model 参数）。")
-    source_setting = None if params.source_lang == "auto" else params.source_lang
-    emit(Stage.TRANSCRIBING, 12.0)
-    target_lang = params.target_lang
+    if not reused_transcript:
+        if _audio_usable(audio_path, media.duration):
+            emit(Stage.EXTRACTING, 12.0)
+        else:
+            with _exclusive_stage(
+                Stage.EXTRACTING,
+                cancel_check,
+                lambda: emit(Stage.EXTRACTING, 2.0, waiting_for=Stage.EXTRACTING.value),
+            ):
+                emit(Stage.EXTRACTING, 2.0, waiting_for="")
+                extract_audio(
+                    input_path,
+                    audio_path,
+                    media.audio_stream_index,
+                    duration=media.duration,
+                    progress_cb=on_extract_progress,
+                    cancel_check=cancel_check,
+                )
+            emit(Stage.EXTRACTING, 12.0)
 
     preview_enabled = (
         (settings.preview_translation if params.preview_translation is None else params.preview_translation)
@@ -555,39 +582,22 @@ def run_pipeline(
         # with different VAD/advanced options.
         asr_settings = settings.model_copy(update=asr_updates)
 
-    asr_signature = _asr_signature(model_name, params, settings)
-    cache_path = work_dir / "transcript.json"
-    signature_path = work_dir / "transcript.signature"
-    cached_signature = ""
-    if signature_path.is_file():
-        try:
-            cached_signature = signature_path.read_text(encoding="utf-8").strip()
-        except OSError:
-            cached_signature = ""
-    transcript = _load_cached_transcript(cache_path, model_name, asr_signature)
-    if transcript is None and cached_signature and cached_signature != asr_signature:
-        # ASR options changed: old partial recognition and translation
-        # checkpoints belong to a different transcript.
-        for stale in (
-            cache_path,
-            work_dir / "asr_checkpoint.jsonl",
-            work_dir / "translate_checkpoint.json",
-        ):
-            try:
-                stale.unlink(missing_ok=True)
-            except OSError:
-                pass
     try:
-        if transcript is not None:
+        if reused_transcript and transcript is not None:
             logger.info(
-                "reusing %d cached transcript segment(s) for %s",
+                "reusing %d cached transcript segment(s) for %s; skipping audio extraction and ASR",
                 len(transcript.segments),
                 input_path.name,
             )
             last = transcript.segments[-1]
-            total = transcript.duration or media.duration
-            fraction = max(0.0, min(1.0, last.end / total)) if total > 0 else 1.0
-            on_asr_progress(fraction, last.text, last.start, last.end)
+            reuse_details: dict[str, object] = {
+                "latest_source_text": last.text,
+                "latest_start": float(last.start),
+                "latest_end": float(last.end),
+            }
+            if media.duration > 0:
+                reuse_details["duration"] = float(media.duration)
+            emit(Stage.TRANSCRIBING, 65.0, **reuse_details)
         else:
             with _exclusive_stage(
                 Stage.TRANSCRIBING,
