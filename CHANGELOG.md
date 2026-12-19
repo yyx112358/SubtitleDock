@@ -6,6 +6,7 @@
 
 ### Added
 
+- 右下角 CPU / GPU 状态小窗：新增 `GET /api/system`（从 `/proc/stat` 计算 CPU 占用率、线程数，并在容器内调用 `nvidia-smi` 读取 GPU 利用率、显存、功率/上限与温度；GPU 采样 0.8 秒缓存，无 NVIDIA GPU 时显示未检测到并优雅降级）；前端每 2 秒刷新（页面隐藏时暂停），可收起为一行的 `CPU / GPU` 小药丸并记住折叠状态，NAS 锁定时接口仍可访问。
 - 失败任务无损重试：失败时保留 `asr_checkpoint.jsonl`、完整 `transcript.json` 与 `translate_checkpoint.json` 到 `data/output/<任务ID>/retry/`，再清理工作目录；新增 `POST /api/jobs/{id}/retry` 与 `POST /api/jobs/retry-failed`（前端“重试”/“重试失败”按钮），重新入队后按模型与参数签名校验并复用识别转录与翻译检查点，避免重复昂贵的语音识别；源视频变化/缺失或缓存签名不匹配时自动回退或跳过。同时修复状态变更与清理竞态（先保存缓存并清理工作目录，再暴露 `failed` 状态）。
 - 可选“加密记住 NAS 密码”：登录页勾选后凭据以 `scrypt` 派生密钥 + HMAC-SHA256 流/Encrypt-then-MAC 认证加密保存到 `data/nas_credentials.enc`（0600），容器重启后台自动挂载并解锁任务（不阻塞启动/健康检查）；`NAS_CRED_KEY` 可提供独立于数据卷的主口令，留空时使用自动生成的 `data/nas_cred_key`；新增 `POST /api/nas/forget` 与登录页“忘记已保存的密码”按钮，取消勾选并登录也会清除；状态接口增加 `remember_supported`、`remembered`、`auto_mounting`、`auto_mount_error`。
 - 收件箱时长改为渐进式探测：`GET /api/inbox` 立即返回文件列表（仅带已缓存时长与 `duration_pending` 标记），新增 `GET /api/inbox/duration?name=...` 由前端以 3 路并发逐文件探测并原地更新各行；切换 NAS 文件夹/刷新时中止旧探测队列，不再让数百个 SMB 视频的 `ffprobe` 阻塞首屏。

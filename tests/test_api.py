@@ -1728,3 +1728,43 @@ def test_retry_failed_jobs_bulk_endpoint(settings):
         for job_id in job_ids:
             assert _wait_job(client, job_id)["status"] == "done"
         assert attempts == 4
+
+
+def test_system_status_endpoint_available_even_when_nas_locked(settings, monkeypatch):
+    from subtitledock import sysmon
+
+    monkeypatch.setattr(
+        sysmon.SystemMonitor,
+        "sample",
+        lambda self: {
+            "cpu": {"percent": 12.5, "cores": 12},
+            "gpus": [
+                {
+                    "index": 0,
+                    "name": "Test GPU",
+                    "utilization_percent": 40.0,
+                    "memory_used_mb": 1024.0,
+                    "memory_total_mb": 8192.0,
+                    "power_draw_w": 80.0,
+                    "power_limit_w": 220.0,
+                    "temperature_c": 55.0,
+                }
+            ],
+            "gpu_error": "",
+        },
+    )
+    settings.ensure_dirs()
+    with _client(settings) as client:
+        response = client.get("/api/system")
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["cpu"]["percent"] == 12.5
+        assert data["gpus"][0]["utilization_percent"] == 40.0
+
+    settings.nas_unc = "//192.168.1.10/share/--NOT YET"
+    mounter = _FakeMounter(settings=settings)
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager, mounter=mounter)
+    with TestClient(app) as client:
+        assert client.get("/api/system").status_code == 200
+        assert client.get("/api/jobs").status_code == 423

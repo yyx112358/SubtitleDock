@@ -2781,10 +2781,133 @@ async function startApp() {
   });
 }
 
+const SYS_MONITOR_COLLAPSED_KEY = "subtitledock.sysmon.collapsed.v1";
+let sysMonitorBusy = false;
+
+function sysMonitorNumber(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function formatSysMemory(mb) {
+  const value = sysMonitorNumber(mb);
+  if (value === null || value <= 0) return "";
+  if (value >= 1024) {
+    const gb = value / 1024;
+    return `${gb.toFixed(gb >= 10 ? 0 : 1)} GB`;
+  }
+  return `${Math.round(value)} MB`;
+}
+
+function updateSysRow(fillId, valueId, percent, missingText) {
+  const fill = $(fillId);
+  const value = $(valueId);
+  const known = percent !== null;
+  if (value) value.textContent = known ? `${Math.round(percent)}%` : missingText;
+  if (fill) {
+    fill.style.width = `${known ? Math.max(0, Math.min(100, percent)) : 0}%`;
+    fill.classList.toggle("hot", known && percent >= 90);
+  }
+}
+
+function renderSysMonitor(data) {
+  const cpuPercent = sysMonitorNumber(data && data.cpu ? data.cpu.percent : null);
+  updateSysRow("#sysCpuFill", "#sysCpuValue", cpuPercent, "--%");
+  const cpuValue = $("#sysCpuValue");
+  if (cpuValue && data && data.cpu && data.cpu.cores) {
+    cpuValue.title = `${data.cpu.cores} 线程 · CPU 占用率`;
+  }
+
+  const gpus = data && Array.isArray(data.gpus) ? data.gpus : [];
+  const gpu = gpus[0] || null;
+  const gpuPercent = gpu ? sysMonitorNumber(gpu.utilization_percent) : null;
+  updateSysRow("#sysGpuFill", "#sysGpuValue", gpuPercent, gpus.length ? "--%" : "N/A");
+  const gpuValue = $("#sysGpuValue");
+  if (gpuValue && gpu && gpu.name) gpuValue.title = gpu.name;
+
+  const sub = $("#sysGpuSub");
+  if (sub) {
+    if (gpu) {
+      const parts = [];
+      const used = formatSysMemory(gpu.memory_used_mb);
+      const total = formatSysMemory(gpu.memory_total_mb);
+      if (used && total) parts.push(`显存 ${used}/${total}`);
+      const power = sysMonitorNumber(gpu.power_draw_w);
+      if (power !== null) {
+        const limit = sysMonitorNumber(gpu.power_limit_w);
+        parts.push(
+          limit !== null && limit > 0
+            ? `功率 ${Math.round(power)}/${Math.round(limit)}W`
+            : `功率 ${Math.round(power)}W`
+        );
+      }
+      const temp = sysMonitorNumber(gpu.temperature_c);
+      if (temp !== null) parts.push(`${Math.round(temp)}°C`);
+      if (gpus.length > 1) parts.push(`共 ${gpus.length} 张卡`);
+      sub.textContent = parts.length ? parts.join(" · ") : gpu.name || "GPU 已连接";
+    } else if (data && data.gpu_error) {
+      sub.textContent = data.gpu_error;
+    } else {
+      sub.textContent = "未检测到 NVIDIA GPU";
+    }
+  }
+
+  const compact = $("#sysExpandBtn");
+  if (compact) {
+    const cpuText = cpuPercent === null ? "--%" : `${Math.round(cpuPercent)}%`;
+    const gpuText = gpuPercent === null ? (gpu ? "--%" : "N/A") : `${Math.round(gpuPercent)}%`;
+    compact.textContent = `CPU ${cpuText} · GPU ${gpuText}`;
+  }
+}
+
+function initSysMonitor() {
+  const root = $("#sysMonitor");
+  if (!root) return;
+  const collapseButton = $("#sysCollapseBtn");
+  const expandButton = $("#sysExpandBtn");
+  const applyCollapsed = (collapsed) => {
+    root.classList.toggle("collapsed", Boolean(collapsed));
+    try {
+      localStorage.setItem(SYS_MONITOR_COLLAPSED_KEY, collapsed ? "1" : "0");
+    } catch (err) {
+      /* ignore unavailable storage */
+    }
+  };
+  let collapsed = false;
+  try {
+    collapsed = localStorage.getItem(SYS_MONITOR_COLLAPSED_KEY) === "1";
+  } catch (err) {
+    collapsed = false;
+  }
+  root.classList.toggle("collapsed", collapsed);
+  collapseButton?.addEventListener("click", () => applyCollapsed(true));
+  expandButton?.addEventListener("click", () => applyCollapsed(false));
+
+  const refresh = async () => {
+    if (sysMonitorBusy || document.hidden) return;
+    sysMonitorBusy = true;
+    try {
+      const data = await apiFetch("/api/system");
+      renderSysMonitor(data);
+    } catch (err) {
+      /* status widget is best-effort; keep the last known values */
+    } finally {
+      sysMonitorBusy = false;
+    }
+  };
+  refresh();
+  setInterval(refresh, 2000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refresh();
+  });
+}
+
 async function init() {
   initConfirmDialog();
   initPreviewWindow();
   initEditJobDialog();
+  initSysMonitor();
   $("#nasLoginForm").addEventListener("submit", handleNasLogin);
   $("#nasForgetBtn")?.addEventListener("click", forgetNasCredentials);
   $("#jobForm").addEventListener("submit", handleUpload);

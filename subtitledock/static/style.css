@@ -1333,7 +1333,7 @@ code {
 .toast {
   position: fixed;
   right: 18px;
-  bottom: 18px;
+  bottom: 112px;
   z-index: 70;
   max-width: min(460px, calc(100vw - 36px));
   padding: 10px 14px;
@@ -1582,4 +1582,137 @@ body.nas-locked { overflow: hidden; }
     min-width: 0;
     resize: none;
   }
+}
+
+
+/* Bottom-right CPU / GPU status mini window. */
+.sys-monitor {
+  position: fixed;
+  right: 14px;
+  bottom: 14px;
+  z-index: 65;
+  color: #e2e8f0;
+  font-size: 11.5px;
+  line-height: 1.35;
+  user-select: none;
+}
+
+.sys-monitor button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.sys-panel {
+  width: 188px;
+  padding: 8px 10px 9px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.88);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.28);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+
+.sys-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 5px;
+  color: #cbd5e1;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.sys-collapse {
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.sys-collapse:hover {
+  color: #fff;
+}
+
+.sys-row {
+  display: grid;
+  grid-template-columns: 28px 1fr 38px;
+  align-items: center;
+  gap: 7px;
+  margin-top: 4px;
+}
+
+.sys-label {
+  color: #94a3b8;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+.sys-bar {
+  height: 5px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.25);
+}
+
+.sys-fill {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: #38bdf8;
+  transition: width 0.5s ease, background-color 0.3s ease;
+}
+
+.sys-fill.gpu {
+  background: #34d399;
+}
+
+.sys-fill.hot {
+  background: #f87171;
+}
+
+.sys-value {
+  text-align: right;
+  color: #f1f5f9;
+  font-variant-numeric: tabular-nums;
+}
+
+.sys-sub {
+  margin-top: 6px;
+  overflow: hidden;
+  color: #94a3b8;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.sys-pill {
+  display: none;
+  padding: 5px 10px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.86);
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.24);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+
+.sys-pill:hover {
+  background: rgba(30, 41, 59, 0.94);
+}
+
+.sys-monitor.collapsed .sys-panel {
+  display: none;
+}
+
+.sys-monitor.collapsed .sys-pill {
+  display: block;
 }

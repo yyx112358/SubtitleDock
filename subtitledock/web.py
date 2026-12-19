@@ -29,6 +29,7 @@ from .jobs import JobManager, JobRecord
 from .languages import LANGUAGE_LABELS, base_language
 from .media import probe_duration_seconds
 from .nas import NasError, NasMounter, normalize_subpath
+from .sysmon import SystemMonitor
 from .schemas import (
     ArtifactOut,
     BatchRequest,
@@ -266,10 +267,12 @@ def create_app(
 
     nas_open_paths = {
         "/api/health",
+        "/api/system",
         "/api/nas/status",
         "/api/nas/mount",
         "/api/nas/forget",
     }
+    system_monitor = SystemMonitor()
     duration_cache: dict[str, tuple[int, float, float | None]] = {}
     duration_lock = threading.Lock()
 
@@ -595,6 +598,11 @@ def create_app(
         except NasError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"inbox_relative": relative, "mounted": mounter.mounted()}
+
+    @app.get("/api/system")
+    def system_status() -> dict:
+        """Lightweight CPU/GPU readings for the bottom-right status widget."""
+        return system_monitor.sample()
 
     @app.get("/api/health")
     def health() -> dict:
