@@ -13,7 +13,7 @@
 
 - **10 种语言**：简体中文、English、日本語、한국어、Español、Français、Deutsch、Русский、Português、Italiano；源语言支持自动检测或显式指定。
 - **本地语音识别**：faster-whisper（CTranslate2），支持 GPU（CUDA 12 / cuDNN 9）和 CPU；可按任务覆盖 VAD、beam、阈值、词级时间戳等高级识别参数。
-- **LLM 翻译**：任意 OpenAI 兼容接口（DeepSeek、OpenAI、Ollama 等）；带术语表与前文上下文；严格校验 JSON、失败重试、断点续跑；默认关闭思考模式以节省 Token 和时间。
+- **LLM 翻译**：任意 OpenAI 兼容接口（DeepSeek、OpenAI、Ollama 等）；带术语表与前文上下文；提示词说明输入为 ASR 识别结果（可能有同音字、听错词、人名误识别、缺字/重复），要求结合上下文保守校正明显识别错误、不凭空补内容；全文初译后再逐批复核校对（`LLM_REVIEW_PASS=true`，默认开启，可设为 `false` 省 Token），复核支持断点续跑、失败仅警告并保留初译；严格校验 JSON、失败重试、断点续跑；默认关闭思考模式以节省 Token 和时间。
 - **多条字幕轨**：已翻译的视频同时生成原文、译文、双语三条轨道（双语为原文在上、译文在下，每边最多 2 行）；`sidecar` 写三份 SRT，`mp4`/`replace` 内嵌三条软字幕轨（默认译文轨），源语言与目标语言相同时只生成原文一条。
 - **单任务调整选项**：可在网页上单独修改任意任务的参数；排队中直接生效，运行中保存后会中断并从受影响的阶段重启，已提取音频和未受影响的识别/翻译检查点会复用；已完成/失败/已取消任务保存后会重新入队。
 - **右下角 CPU / GPU 状态小窗**：实时显示 CPU 占用率、GPU 利用率，以及显存、功率和温度；每 2 秒刷新，页面不可见时暂停，可收起为单行小药丸，也可点“放大”展开为更大的面板并绘制最近约 3 分钟的 CPU / GPU 占用曲线（记住折叠/放大状态）；无 NVIDIA GPU 时自动显示未检测到，不影响页面。
@@ -292,6 +292,7 @@ Linux 可直接调用 API 或使用 `docker compose exec` 运行 CLI。
 | `LLM_PROXY` | 空 | LLM 请求显式 HTTP(S) 代理（如 `http://host.docker.internal:7890`）；留空使用环境代理，但忽略容器内 `127.0.0.1/localhost` 回环代理 |
 | `LLM_BATCH_CUES` / `LLM_BATCH_CHARS` | `30` / `3000` | 每批字幕条数 / 字符上限 |
 | `LLM_THINKING` | `false` | 是否允许模型思考；`false` 会发送 `thinking: {"type":"disabled"}`，不支持时自动降级 |
+| `LLM_REVIEW_PASS` | `true` | 全文初译后逐批复核校对（ASR 原文 + 初译），提升识别有误时的翻译准确性；约多一次翻译的 LLM 调用/Token，设为 `false` 可关闭 |
 | `PREVIEW_TRANSLATION` | `true` | 识别中是否启用草稿预览翻译 |
 | `PREVIEW_TRANSLATION_SEGMENTS` | `20` | 每累计多少段识别原文触发一次预览翻译 |
 | `ASR_MODEL` | `large-v3` | Whisper 模型（也可用 `large-v3-turbo` / `medium` / `small`） |

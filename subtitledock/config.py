@@ -122,6 +122,10 @@ class Settings(BaseSettings):
     llm_retry_backoff_s: float = Field(default=1.0, ge=0)
     llm_context_lines: int = Field(default=4, ge=0, le=20)
     llm_fit_overlong: bool = True
+    # After translating all cues, review every batch once (source ASR text +
+    # draft translation) to catch ASR-induced mistranslations, wrong names or
+    # inconsistent terms. Roughly doubles LLM calls/tokens for translation.
+    llm_review_pass: bool = True
     # Reasoning models such as deepseek-flash think by default; subtitle
     # translation does not need it and thinking inflates output tokens by ~10x.
     # False sends thinking={"type": "disabled"}; endpoints that reject the

@@ -86,6 +86,10 @@
               识别结束后仍会全文正式翻译。关闭可减少翻译 Token 消耗和识别停顿。
             </span>
           </label>
+          <p class="hint">
+            <strong>翻译准确性</strong>：翻译模型会按 ASR 字幕可能含同音误识别/缺字来理解并保守校正；全文初译完成后还会逐批复核校对（服务端
+            <code>LLM_REVIEW_PASS=true</code>，默认开启，设为 <code>false</code> 可省 Token）。
+          </p>
           <p class="hint" id="langHint"></p>
           <p class="hint">
             支持 zh / en / ja / ko / es / fr / de / ru / pt / it。源语言可固定为明确语种，避免开头音乐或无对白被误判；

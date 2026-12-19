@@ -27,6 +27,9 @@ def settings(tmp_path: Path) -> Settings:
         llm_model="test-model",
         llm_retry_backoff_s=0.0,
         llm_max_retries=2,
+        # Unit tests of the base translation pass keep one call per batch;
+        # review-pass tests opt in with llm_review_pass=True.
+        llm_review_pass=False,
         hf_endpoint="https://hf-mirror.com",
         # Never inherit NAS_UNC from the project .env during tests: a configured
         # NAS gates job workers until the login page mounts it.

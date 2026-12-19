@@ -572,3 +572,189 @@ def test_loopback_proxy_env_is_ignored_unless_explicit(settings, monkeypatch):
     LLMTranslator(settings)._make_client()
     assert "trust_env" not in captured[-1]
     assert "proxy" not in captured[-1]
+
+
+def test_review_pass_is_enabled_by_default():
+    from subtitledock.config import Settings
+
+    assert Settings.model_fields["llm_review_pass"].default is True
+
+
+def test_prompts_mention_asr_uncertainty(settings):
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "你好"}}]},
+        )
+
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    assert (
+        translator.translate_block("こんにちは", source_lang="ja", target_lang="zh")
+        == "你好"
+    )
+    system = captured["body"]["messages"][0]["content"]
+    assert "automatic speech recognition" in system
+    assert "homophones" in system
+
+
+def test_translate_review_pass_revises_every_batch_with_context(settings, tmp_path):
+    settings = settings.model_copy(
+        update={
+            "llm_review_pass": True,
+            "llm_batch_cues": 2,
+            "llm_batch_chars": 1000,
+            "llm_fit_overlong": False,
+            "llm_json_mode": False,
+            "llm_max_retries": 2,
+            "llm_context_lines": 2,
+        }
+    )
+    review_marker = "Subtitle pairs to review (JSON array of [source, draft translation]):"
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        user_text = _user_text(request)
+        if review_marker in user_text:
+            pairs = json.loads(user_text[user_text.rfind(review_marker) + len(review_marker) :].strip())
+            calls.append(("review", user_text))
+            return _content({"translations": ["R" + draft for _, draft in pairs]})
+        system = body["messages"][0]["content"]
+        assert "automatic speech recognition" in system
+        assert "misheard" in system
+        items = _subtitle_texts(user_text)
+        calls.append(("translate", user_text))
+        return _content({"translations": ["T" + text for text in items]})
+
+    cues = [Cue(float(i), float(i) + 0.9, f"line {i}") for i in range(1, 6)]
+    checkpoint = tmp_path / "translate_checkpoint.json"
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    result = translator.translate(
+        cues,
+        source_lang="en",
+        target_lang="zh",
+        glossary="",
+        max_chars=40,
+        progress_cb=lambda _: None,
+        cancel_check=lambda: None,
+        checkpoint_path=checkpoint,
+    )
+    assert [cue.text for cue in result] == [f"RTline {i}" for i in range(1, 6)]
+    phases = [phase for phase, _ in calls]
+    assert phases == ["translate", "translate", "translate", "review", "review", "review"]
+    # The second review batch receives already-reviewed lines as context.
+    assert "- line 2 -> RTline 2" in calls[4][1]
+    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+    assert saved["reviewed"] == [1, 2, 3, 4, 5]
+    assert saved["translated"]["1"] == "RTline 1"
+
+
+def test_translate_review_pass_resumes_from_reviewed_checkpoint(settings, tmp_path):
+    settings = settings.model_copy(
+        update={
+            "llm_review_pass": True,
+            "llm_batch_cues": 2,
+            "llm_batch_chars": 1000,
+            "llm_fit_overlong": False,
+            "llm_json_mode": False,
+            "llm_max_retries": 2,
+        }
+    )
+    review_marker = "Subtitle pairs to review (JSON array of [source, draft translation]):"
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        user_text = _user_text(request)
+        if review_marker in user_text:
+            pairs = json.loads(user_text[user_text.rfind(review_marker) + len(review_marker) :].strip())
+            calls.append("review")
+            return _content({"translations": ["R" + draft for _, draft in pairs]})
+        items = _subtitle_texts(user_text)
+        calls.append("translate")
+        return _content({"translations": ["T" + text for text in items]})
+
+    cues = [Cue(float(i), float(i) + 0.9, f"line {i}") for i in range(1, 6)]
+    checkpoint = tmp_path / "translate_checkpoint.json"
+
+    class StopAfterReviewBatch(Exception):
+        pass
+
+    def stop_after_first_review(fraction: float) -> None:
+        if fraction > 0.8:
+            raise StopAfterReviewBatch()
+
+    first = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    with pytest.raises(StopAfterReviewBatch):
+        first.translate(
+            cues,
+            source_lang="en",
+            target_lang="zh",
+            glossary="",
+            max_chars=40,
+            progress_cb=stop_after_first_review,
+            cancel_check=lambda: None,
+            checkpoint_path=checkpoint,
+        )
+    assert calls == ["translate", "translate", "translate", "review"]
+    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+    assert saved["reviewed"] == [1, 2]
+    assert saved["translated"]["1"] == "RTline 1"
+    assert saved["translated"]["3"] == "Tline 3"
+
+    resumed_calls_before = len(calls)
+    resumed = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    result = resumed.translate(
+        cues,
+        source_lang="en",
+        target_lang="zh",
+        glossary="",
+        max_chars=40,
+        progress_cb=lambda _: None,
+        cancel_check=lambda: None,
+        checkpoint_path=checkpoint,
+    )
+    # All translation batches and the first review batch are restored.
+    assert calls[resumed_calls_before:] == ["review", "review"]
+    assert [cue.text for cue in result] == [f"RTline {i}" for i in range(1, 6)]
+
+
+def test_review_pass_failure_keeps_drafts_and_warns(settings):
+    settings = settings.model_copy(
+        update={
+            "llm_review_pass": True,
+            "llm_batch_cues": 10,
+            "llm_batch_chars": 1000,
+            "llm_fit_overlong": False,
+            "llm_json_mode": False,
+            "llm_max_retries": 1,
+        }
+    )
+    review_marker = "Subtitle pairs to review (JSON array of [source, draft translation]):"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        user_text = _user_text(request)
+        if review_marker in user_text:
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": "not json"}}]}
+            )
+        items = _subtitle_texts(user_text)
+        return _content({"translations": ["T" + text for text in items]})
+
+    progress: list[float] = []
+    translator = LLMTranslator(settings, transport=httpx.MockTransport(handler))
+    result = translator.translate(
+        [Cue(0.0, 1.0, "line 1")],
+        source_lang="en",
+        target_lang="zh",
+        glossary="",
+        max_chars=40,
+        progress_cb=progress.append,
+        cancel_check=lambda: None,
+    )
+    assert [cue.text for cue in result] == ["Tline 1"]
+    assert progress[-1] == 1.0
+    assert translator.warnings
+    assert "复核失败" in translator.warnings[0]
