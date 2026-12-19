@@ -244,7 +244,7 @@ def test_local_mux_progress_reports_media_timeline(sample_video, tmp_path):
     assert replace_events
     assert replace_events == sorted(replace_events)
     assert all(0.0 <= value <= 1.0 for value in replace_events)
-    assert replace_events[-1] > 0.5
+    assert replace_events[-1] == 1.0
 
     mp4_events: list[float] = []
     output = tmp_path / "progress-output.mp4"
@@ -260,4 +260,4 @@ def test_local_mux_progress_reports_media_timeline(sample_video, tmp_path):
     assert output.is_file() and output.stat().st_size > 0
     assert mp4_events
     assert mp4_events == sorted(mp4_events)
-    assert mp4_events[-1] > 0.5
+    assert mp4_events[-1] == 1.0

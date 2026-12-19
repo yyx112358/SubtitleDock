@@ -811,6 +811,11 @@ def _run_ffmpeg_stream(
             except OSError:
                 pass
         raise
+    if returncode == 0 and total > 0 and progress_cb is not None:
+        # Short/fast jobs may exit between FFmpeg progress ticks without ever
+        # reporting the final timestamp; make successful runs always finish
+        # at 100%.
+        progress_cb(1.0)
     return returncode, "\n".join(error_lines)
 
 
