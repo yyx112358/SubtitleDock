@@ -1911,10 +1911,13 @@ function renderJob(job, queueRank) {
     link.title = `${artifact.name}（${formatBytes(artifact.size)}）`;
     actions.append(link);
   }
-  if (job.status === "failed") {
-    const retry = el("button", "small", "重试");
+  if (job.status === "failed" || job.status === "canceled") {
+    const retry = el("button", "small", job.status === "canceled" ? "重新开始" : "重试");
     retry.type = "button";
-    retry.title = "重新加入队列；已保存的语音转录和翻译检查点会被复用，避免重新识别";
+    retry.title =
+      job.status === "canceled"
+        ? "重新加入队列；取消前已保存的语音转录和翻译检查点会被复用"
+        : "重新加入队列；已保存的语音转录和翻译检查点会被复用，避免重新识别";
     retry.addEventListener("click", () => retryJob(job, retry));
     actions.append(retry);
   }
@@ -2150,7 +2153,7 @@ async function stopAllJobs(button) {
   }
   const confirmed = await askConfirm({
     title: "停止全部任务",
-    message: `将停止 ${active.length} 个排队中和运行中的任务。\n正在处理的任务会立即中止并标记为已取消，已完成的进度不会保留。`,
+    message: `将停止 ${active.length} 个排队中和运行中的任务。\n正在处理的任务会立即中止并标记为已取消；已保存的语音转录和翻译检查点会保留，之后可在任务卡片点“重新开始”继续。`,
     confirmText: "全部停止",
     danger: true,
   });
@@ -2170,24 +2173,26 @@ async function stopAllJobs(button) {
 }
 
 async function retryJob(job, button) {
+  const originalText = button.textContent;
   button.disabled = true;
-  button.textContent = "重试中…";
+  button.textContent = job.status === "canceled" ? "重新开始中…" : "重试中…";
   try {
     const data = await apiFetch(`/api/jobs/${encodeURIComponent(job.id)}/retry`, {
       method: "POST",
     });
     const reused = Boolean(data && data.transcript_reused);
+    const prefix = job.status === "canceled" ? "已重新开始" : "已重新入队";
     showToast(
       reused
-        ? "已重新入队：复用已识别转录，无需重新语音识别"
-        : "已重新加入队列（没有可复用转录，将重新识别）",
+        ? `${prefix}：复用已识别转录，无需重新语音识别`
+        : `${prefix}（没有可复用转录，将重新识别）`,
       "success"
     );
     await refreshJobs();
   } catch (err) {
     showToast(err.message);
     button.disabled = false;
-    button.textContent = "重试";
+    button.textContent = originalText;
   }
 }
 

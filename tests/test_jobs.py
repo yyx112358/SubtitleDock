@@ -1245,3 +1245,153 @@ def test_config_defaults_allow_non_asr_stage_parallelism():
     assert fields["mux_concurrency"].default == 2
     assert fields["cache_source_local"].default is True
     assert fields["replace_verify_sha256"].default is True
+
+
+def test_canceled_job_preserves_caches_and_can_restart(settings, tmp_path):
+    from subtitledock.files import safe_output_stem
+    from subtitledock.pipeline import _asr_signature
+
+    settings.ensure_dirs()
+    input_file = tmp_path / "cancel-me.mp4"
+    input_file.write_bytes(b"source")
+    params = JobParams(target_lang="zh", source_lang="ja")
+    signature = _asr_signature(
+        (params.model or settings.asr_model).strip(), params, settings
+    )
+    attempts = 0
+    started = threading.Event()
+
+    def runner(input_path, params_arg, settings_arg, work_dir, output_dir, report, check_cancel):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            payload = {
+                "input": "cancel-me.mp4",
+                "model": "large-v3",
+                "detected_language": "ja",
+                "language_probability": 0.9,
+                "duration": 2.0,
+                "segments": [
+                    {"start": 0.0, "end": 1.0, "text": "こんにちは", "words": []}
+                ],
+                "asr_signature": signature,
+            }
+            stem = safe_output_stem("cancel-me.mp4")
+            raw = json.dumps(payload, ensure_ascii=False)
+            (output_dir / f"{stem}.transcript.json").write_text(raw, encoding="utf-8")
+            (work_dir / "transcript.json").write_text(raw, encoding="utf-8")
+            (work_dir / "asr_checkpoint.jsonl").write_text(
+                '{"type":"meta"}\n', encoding="utf-8"
+            )
+            (work_dir / "translate_checkpoint.json").write_text(
+                '{"fingerprint":"fp","translated":{},"usage":{}}', encoding="utf-8"
+            )
+            started.set()
+            while True:
+                check_cancel()
+                time.sleep(0.01)
+        assert (work_dir / "transcript.json").read_text(encoding="utf-8")
+        assert (work_dir / "transcript.signature").read_text(encoding="utf-8") == signature
+        assert (work_dir / "translate_checkpoint.json").is_file()
+        output = output_dir / "result.srt"
+        output.write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+        return PipelineResult(
+            artifacts=[Artifact("result.srt", "subtitle", output.stat().st_size)],
+            warnings=[],
+            detected_language="ja",
+            translated=True,
+        )
+
+    manager = JobManager(settings, runner=runner)
+    manager.start()
+    try:
+        record = manager.submit(params, input_file, "cancel-me.mp4")
+        assert started.wait(3.0)
+        canceled = manager.cancel(record.id)
+        assert canceled is not None
+        final = _wait_for(
+            lambda: (
+                job
+                if (job := manager.store.get(record.id))
+                and job.status == JobStatus.CANCELED
+                else None
+            )
+        )
+        assert final.status == JobStatus.CANCELED
+        retry_dir = settings.output_dir / record.id / "retry"
+        assert (retry_dir / "asr_checkpoint.jsonl").is_file()
+        assert (retry_dir / "transcript.json").is_file()
+        assert (retry_dir / "translate_checkpoint.json").is_file()
+        assert not (settings.work_dir / record.id).exists()
+
+        restarted, action, reused = manager.retry_failed_job(record.id)
+        assert action == "queued"
+        assert reused is True
+        assert restarted is not None and restarted.status == JobStatus.QUEUED
+        assert restarted.progress == 65.0
+        done = _wait_for(
+            lambda: (
+                job
+                if (job := manager.store.get(record.id))
+                and job.status == JobStatus.DONE
+                else None
+            )
+        )
+        assert done.status == JobStatus.DONE
+        assert attempts == 2
+    finally:
+        manager.shutdown()
+
+
+def test_canceled_queued_job_can_restart_without_cache(settings, tmp_path):
+    settings.ensure_dirs()
+    settings.max_concurrent_jobs = 1
+    release = threading.Event()
+    started = threading.Event()
+
+    def runner(input_path, params_arg, settings_arg, work_dir, output_dir, report, check_cancel):
+        if input_path.name == "blocker.mp4":
+            started.set()
+            while not release.is_set():
+                check_cancel()
+                time.sleep(0.01)
+        out = output_dir / "out.srt"
+        out.write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n", encoding="utf-8")
+        return PipelineResult(
+            artifacts=[Artifact("out.srt", "subtitle", out.stat().st_size)],
+            warnings=[],
+            detected_language="ja",
+            translated=True,
+        )
+
+    manager = JobManager(settings, runner=runner)
+    manager.start()
+    try:
+        blocker = tmp_path / "blocker.mp4"
+        blocker.write_bytes(b"b")
+        queued_file = tmp_path / "queued.mp4"
+        queued_file.write_bytes(b"q")
+        params = JobParams(target_lang="zh", source_lang="ja")
+        manager.submit(params, blocker, "blocker.mp4")
+        assert started.wait(3.0)
+        queued = manager.submit(params, queued_file, "queued.mp4")
+        canceled = manager.cancel(queued.id)
+        assert canceled is not None and canceled.status == JobStatus.CANCELED
+
+        restarted, action, reused = manager.retry_failed_job(queued.id)
+        assert action == "queued"
+        assert reused is False
+        assert restarted is not None and restarted.status == JobStatus.QUEUED
+        release.set()
+        done = _wait_for(
+            lambda: (
+                job
+                if (job := manager.store.get(queued.id))
+                and job.status == JobStatus.DONE
+                else None
+            )
+        )
+        assert done.status == JobStatus.DONE
+    finally:
+        release.set()
+        manager.shutdown()

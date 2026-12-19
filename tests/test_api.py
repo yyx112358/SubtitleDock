@@ -1768,3 +1768,75 @@ def test_system_status_endpoint_available_even_when_nas_locked(settings, monkeyp
     with TestClient(app) as client:
         assert client.get("/api/system").status_code == 200
         assert client.get("/api/jobs").status_code == 423
+
+
+def test_retry_canceled_job_endpoint_reuses_transcript(settings):
+    from subtitledock.files import safe_output_stem
+    from subtitledock.pipeline import _asr_signature
+
+    settings.ensure_dirs()
+    video = settings.inbox_dir / "cancel retry.mp4"
+    video.write_bytes(b"source bytes")
+    params = {"target_lang": "zh", "source_lang": "ja"}
+    signature = _asr_signature(settings.asr_model, JobParams(**params), settings)
+    attempts = 0
+
+    def runner(input_path, params_arg, settings_arg, work_dir, output_dir, report, check_cancel):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            payload = {
+                "input": "cancel retry.mp4",
+                "model": settings.asr_model,
+                "detected_language": "ja",
+                "language_probability": 0.9,
+                "duration": 2.0,
+                "segments": [
+                    {"start": 0.0, "end": 1.0, "text": "こんにちは", "words": []}
+                ],
+                "asr_signature": signature,
+            }
+            stem = safe_output_stem("cancel retry.mp4")
+            raw = json.dumps(payload, ensure_ascii=False)
+            (output_dir / f"{stem}.transcript.json").write_text(raw, encoding="utf-8")
+            (work_dir / "transcript.json").write_text(raw, encoding="utf-8")
+            while True:
+                check_cancel()
+                time.sleep(0.01)
+        assert (work_dir / "transcript.json").is_file()
+        srt = output_dir / "cancel retry.zh.srt"
+        srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+        return PipelineResult(
+            artifacts=[Artifact(srt.name, "subtitle", srt.stat().st_size)],
+            warnings=[],
+            detected_language="ja",
+            translated=True,
+        )
+
+    manager = JobManager(settings, runner=runner)
+    app = create_app(settings=settings, manager=manager)
+    with TestClient(app) as client:
+        created = client.post("/api/jobs", json={"filename": video.name, "options": params})
+        assert created.status_code == 200, created.text
+        job_id = created.json()["id"]
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if (settings.work_dir / job_id / "transcript.json").is_file():
+                break
+            time.sleep(0.02)
+        assert (settings.work_dir / job_id / "transcript.json").is_file()
+
+        canceled = client.post(f"/api/jobs/{job_id}/cancel")
+        assert canceled.status_code == 200
+        assert _wait_job(client, job_id)["status"] == "canceled"
+
+        retried = client.post(f"/api/jobs/{job_id}/retry")
+        assert retried.status_code == 200, retried.text
+        body = retried.json()
+        assert body["transcript_reused"] is True
+        assert body["job"]["status"] == "queued"
+        assert body["job"]["progress"] == 65.0
+        done = _wait_job(client, job_id)
+        assert done["status"] == "done", done
+        assert attempts == 2
+        assert client.post(f"/api/jobs/{job_id}/retry").status_code == 409

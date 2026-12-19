@@ -6,6 +6,7 @@
 
 ### Added
 
+- 已取消任务支持“重新开始”：运行中任务被取消时同样把 `asr_checkpoint.jsonl`、`transcript.json` 与 `translate_checkpoint.json` 保存到 `data/output/<任务ID>/retry/`，取消任务卡片新增“重新开始”按钮，复用原 `/api/jobs/{id}/retry` 接口（现同时接受 `failed` 与 `canceled`），命中缓存时直接从 65% 进入翻译，队列中取消的任务则从头运行；上传副本已清理时提示重新提交。停止全部任务的确认说明同步更新，不再误称进度不保留。
 - 右下角 CPU / GPU 状态小窗：新增 `GET /api/system`（从 `/proc/stat` 计算 CPU 占用率、线程数，并在容器内调用 `nvidia-smi` 读取 GPU 利用率、显存、功率/上限与温度；GPU 采样 0.8 秒缓存，无 NVIDIA GPU 时显示未检测到并优雅降级）；前端每 2 秒刷新（页面隐藏时暂停），可收起为一行的 `CPU / GPU` 小药丸并记住折叠状态，NAS 锁定时接口仍可访问。
 - 状态小窗“放大”模式：点击“放大”切换为较大面板，用 Canvas 绘制最近约 3 分钟（90 个采样点）的 CPU 与 GPU 占用率曲线（0/50/100% 参考线、当前点圆点、自动标注时间范围、适配系统缩放），保留显存/功率/温度行与折叠小药丸；折叠与放大状态均记入 `localStorage`，展开时 toast 自动上移避让。
 - 失败任务无损重试：失败时保留 `asr_checkpoint.jsonl`、完整 `transcript.json` 与 `translate_checkpoint.json` 到 `data/output/<任务ID>/retry/`，再清理工作目录；新增 `POST /api/jobs/{id}/retry` 与 `POST /api/jobs/retry-failed`（前端“重试”/“重试失败”按钮），重新入队后按模型与参数签名校验并复用识别转录与翻译检查点，避免重复昂贵的语音识别；源视频变化/缺失或缓存签名不匹配时自动回退或跳过。同时修复状态变更与清理竞态（先保存缓存并清理工作目录，再暴露 `failed` 状态）。

@@ -925,7 +925,7 @@ def create_app(
         if record is None or action == "missing":
             raise HTTPException(status_code=404, detail="任务不存在")
         if action == "not_failed":
-            raise HTTPException(status_code=409, detail="只有失败的任务可以重试")
+            raise HTTPException(status_code=409, detail="只有失败或已取消的任务可以重试")
         if action == "source_missing":
             raise HTTPException(
                 status_code=400,

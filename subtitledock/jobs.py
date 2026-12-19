@@ -1311,7 +1311,7 @@ class JobManager:
             return self.store.get(job_id), "queued"
 
     def retry_failed_job(self, job_id: str) -> tuple[JobRecord | None, str, bool]:
-        """Requeue a failed job, reusing its transcript/checkpoints when valid.
+        """Requeue a failed or canceled job, reusing its transcript/checkpoints.
 
         Returns ``(record, action, reused_transcript)`` where action is
         ``missing``, ``not_failed``, ``source_missing`` or ``queued``.
@@ -1321,7 +1321,7 @@ class JobManager:
             record = self.store.get(job_id)
             if record is None:
                 return None, "missing", False
-            if record.status != JobStatus.FAILED:
+            if record.status not in (JobStatus.FAILED, JobStatus.CANCELED):
                 return record, "not_failed", False
             source = Path(record.input_path)
             if not source.is_file():
@@ -1909,6 +1909,9 @@ class JobManager:
                 )
                 logger.info("job %s skipped", job_id)
             else:
+                # Keep ASR/translation caches so a canceled job can be
+                # restarted later without repeating paid speech recognition.
+                self._preserve_failed_work(job_id, work_dir)
                 self.store.update(
                     job_id,
                     status=JobStatus.CANCELED,
