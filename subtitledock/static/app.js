@@ -2938,29 +2938,34 @@ function renderSysMonitor(data) {
   if (gpuValue && gpu && gpu.name) gpuValue.title = gpu.name;
 
   const sub = $("#sysGpuSub");
+  const powerSub = $("#sysPowerSub");
   if (sub) {
     if (gpu) {
       const parts = [];
       const used = formatSysMemory(gpu.memory_used_mb);
       const total = formatSysMemory(gpu.memory_total_mb);
       if (used && total) parts.push(`显存 ${used}/${total}`);
-      const power = sysMonitorNumber(gpu.power_draw_w);
-      if (power !== null) {
-        const limit = sysMonitorNumber(gpu.power_limit_w);
-        parts.push(
-          limit !== null && limit > 0
-            ? `功率 ${Math.round(power)}/${Math.round(limit)}W`
-            : `功率 ${Math.round(power)}W`
-        );
-      }
       const temp = sysMonitorNumber(gpu.temperature_c);
       if (temp !== null) parts.push(`${Math.round(temp)}°C`);
       if (gpus.length > 1) parts.push(`共 ${gpus.length} 张卡`);
       sub.textContent = parts.length ? parts.join(" · ") : gpu.name || "GPU 已连接";
-    } else if (data && data.gpu_error) {
-      sub.textContent = data.gpu_error;
+      const power = sysMonitorNumber(gpu.power_draw_w);
+      if (powerSub) {
+        if (power === null) {
+          powerSub.textContent = "";
+        } else {
+          const limit = sysMonitorNumber(gpu.power_limit_w);
+          powerSub.textContent =
+            limit !== null && limit > 0
+              ? `功率 ${Math.round(power)} / ${Math.round(limit)} W`
+              : `功率 ${Math.round(power)} W`;
+        }
+      }
     } else {
-      sub.textContent = "未检测到 NVIDIA GPU";
+      sub.textContent = data && data.gpu_error
+        ? data.gpu_error
+        : "未检测到 NVIDIA GPU";
+      if (powerSub) powerSub.textContent = "";
     }
   }
 

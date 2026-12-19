@@ -1762,6 +1762,10 @@ body.nas-locked { overflow: hidden; }
   text-overflow: ellipsis;
 }
 
+.sys-sub:empty {
+  display: none;
+}
+
 .sys-pill {
   display: none;
   padding: 5px 10px;
