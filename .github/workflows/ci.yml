@@ -21,6 +21,6 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-dev.txt
       - name: Python tests
-        run: pytest -q
+        run: python -m pytest -q
       - name: Check frontend JavaScript
         run: node --check subtitledock/static/app.js
