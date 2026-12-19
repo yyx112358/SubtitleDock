@@ -441,7 +441,10 @@
     <div class="sys-panel">
       <div class="sys-head">
         <span>CPU / GPU</span>
-        <button type="button" class="sys-collapse" id="sysCollapseBtn" title="收起状态小窗" aria-label="收起状态小窗">–</button>
+        <span class="sys-head-actions">
+          <button type="button" class="sys-head-btn" id="sysExpandToggle" title="放大并显示 CPU / GPU 占用曲线" aria-label="放大并显示 CPU / GPU 占用曲线">放大</button>
+          <button type="button" class="sys-head-btn sys-collapse" id="sysCollapseBtn" title="收起状态小窗" aria-label="收起状态小窗">–</button>
+        </span>
       </div>
       <div class="sys-row">
         <span class="sys-label">CPU</span>
@@ -454,6 +457,13 @@
         <span class="sys-value" id="sysGpuValue">--%</span>
       </div>
       <div class="sys-sub" id="sysGpuSub">正在读取 GPU 状态…</div>
+      <div class="sys-chart" id="sysChartWrap">
+        <div class="sys-chart-head">
+          <span class="sys-legend"><i class="sys-swatch cpu"></i>CPU <i class="sys-swatch gpu"></i>GPU</span>
+          <span id="sysChartRange">最近 --</span>
+        </div>
+        <canvas id="sysChart" aria-label="CPU 与 GPU 占用率曲线"></canvas>
+      </div>
     </div>
     <button type="button" class="sys-pill" id="sysExpandBtn" title="展开 CPU / GPU 状态" aria-label="展开 CPU / GPU 状态">CPU --% · GPU --%</button>
   </aside>

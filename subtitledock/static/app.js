@@ -2782,6 +2782,10 @@ async function startApp() {
 }
 
 const SYS_MONITOR_COLLAPSED_KEY = "subtitledock.sysmon.collapsed.v1";
+const SYS_MONITOR_EXPANDED_KEY = "subtitledock.sysmon.expanded.v1";
+const SYS_HISTORY_LIMIT = 90;
+const SYS_SAMPLE_INTERVAL_MS = 2000;
+const sysHistory = { cpu: [], gpu: [] };
 let sysMonitorBusy = false;
 
 function sysMonitorNumber(value) {
@@ -2808,6 +2812,113 @@ function updateSysRow(fillId, valueId, percent, missingText) {
   if (fill) {
     fill.style.width = `${known ? Math.max(0, Math.min(100, percent)) : 0}%`;
     fill.classList.toggle("hot", known && percent >= 90);
+  }
+}
+
+function pushSysHistory(cpuPercent, gpuPercent) {
+  sysHistory.cpu.push(cpuPercent);
+  sysHistory.gpu.push(gpuPercent);
+  const overflow = sysHistory.cpu.length - SYS_HISTORY_LIMIT;
+  if (overflow > 0) {
+    sysHistory.cpu.splice(0, overflow);
+    sysHistory.gpu.splice(0, overflow);
+  }
+}
+
+function drawSysChart() {
+  const root = $("#sysMonitor");
+  const canvas = $("#sysChart");
+  if (
+    !root ||
+    !canvas ||
+    !root.classList.contains("expanded") ||
+    root.classList.contains("collapsed")
+  ) {
+    return;
+  }
+  const width = Math.round(canvas.clientWidth);
+  const height = Math.round(canvas.clientHeight);
+  if (width <= 0 || height <= 0) return;
+  const ratio = Math.min(2, window.devicePixelRatio || 1);
+  const pixelWidth = Math.round(width * ratio);
+  const pixelHeight = Math.round(height * ratio);
+  if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+    canvas.width = pixelWidth;
+    canvas.height = pixelHeight;
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  const pad = { left: 24, right: 6, top: 6, bottom: 4 };
+  const plotWidth = Math.max(1, width - pad.left - pad.right);
+  const plotHeight = Math.max(1, height - pad.top - pad.bottom);
+  ctx.font = '9px -apple-system, "Segoe UI", sans-serif';
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  for (const level of [0, 50, 100]) {
+    const y = Math.round(pad.top + plotHeight * (1 - level / 100)) + 0.5;
+    ctx.strokeStyle =
+      level === 0 ? "rgba(148, 163, 184, 0.35)" : "rgba(148, 163, 184, 0.18)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(pad.left + plotWidth, y);
+    ctx.stroke();
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText(String(level), pad.left - 4, y);
+  }
+
+  const drawSeries = (values, color) => {
+    const visible = values.slice(-SYS_HISTORY_LIMIT);
+    if (!visible.length) return;
+    const offset = SYS_HISTORY_LIMIT - visible.length;
+    const xAt = (slot) =>
+      pad.left + plotWidth * (slot / Math.max(1, SYS_HISTORY_LIMIT - 1));
+    const yAt = (value) =>
+      pad.top + plotHeight * (1 - Math.max(0, Math.min(100, value)) / 100);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.6;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    let started = false;
+    let lastPoint = null;
+    for (let slot = offset; slot < SYS_HISTORY_LIMIT; slot += 1) {
+      const value = sysMonitorNumber(visible[slot - offset]);
+      if (value === null) {
+        started = false;
+        continue;
+      }
+      const x = xAt(slot);
+      const y = yAt(value);
+      if (started) ctx.lineTo(x, y);
+      else {
+        ctx.moveTo(x, y);
+        started = true;
+      }
+      lastPoint = { x, y };
+    }
+    ctx.stroke();
+    if (lastPoint) {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(lastPoint.x, lastPoint.y, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  };
+  drawSeries(sysHistory.cpu, "#38bdf8");
+  drawSeries(sysHistory.gpu, "#34d399");
+
+  const range = $("#sysChartRange");
+  if (range) {
+    const seconds = Math.max(0, (sysHistory.cpu.length - 1) * (SYS_SAMPLE_INTERVAL_MS / 1000));
+    if (seconds < 60) range.textContent = `最近 ${Math.max(1, Math.round(seconds))} 秒`;
+    else {
+      const minutes = seconds / 60;
+      range.textContent = `最近 ${minutes.toFixed(minutes % 1 === 0 ? 0 : 1)} 分钟`;
+    }
   }
 }
 
@@ -2859,30 +2970,65 @@ function renderSysMonitor(data) {
     const gpuText = gpuPercent === null ? (gpu ? "--%" : "N/A") : `${Math.round(gpuPercent)}%`;
     compact.textContent = `CPU ${cpuText} · GPU ${gpuText}`;
   }
+  pushSysHistory(cpuPercent, gpuPercent);
+  drawSysChart();
 }
 
 function initSysMonitor() {
   const root = $("#sysMonitor");
   if (!root) return;
   const collapseButton = $("#sysCollapseBtn");
-  const expandButton = $("#sysExpandBtn");
-  const applyCollapsed = (collapsed) => {
-    root.classList.toggle("collapsed", Boolean(collapsed));
+  const pillButton = $("#sysExpandBtn");
+  const expandToggle = $("#sysExpandToggle");
+  let collapsed = false;
+  let expanded = false;
+  try {
+    collapsed = localStorage.getItem(SYS_MONITOR_COLLAPSED_KEY) === "1";
+    expanded = localStorage.getItem(SYS_MONITOR_EXPANDED_KEY) === "1";
+  } catch (err) {
+    collapsed = false;
+    expanded = false;
+  }
+  const save = (key, value) => {
     try {
-      localStorage.setItem(SYS_MONITOR_COLLAPSED_KEY, collapsed ? "1" : "0");
+      localStorage.setItem(key, value ? "1" : "0");
     } catch (err) {
       /* ignore unavailable storage */
     }
   };
-  let collapsed = false;
-  try {
-    collapsed = localStorage.getItem(SYS_MONITOR_COLLAPSED_KEY) === "1";
-  } catch (err) {
+  const sync = () => {
+    root.classList.toggle("collapsed", collapsed);
+    root.classList.toggle("expanded", expanded && !collapsed);
+    if (expandToggle) {
+      expandToggle.textContent = expanded ? "还原" : "放大";
+      expandToggle.title = expanded
+        ? "还原为紧凑模式"
+        : "放大并显示 CPU / GPU 占用曲线";
+      expandToggle.setAttribute("aria-label", expandToggle.title);
+    }
+    if (!collapsed && expanded) drawSysChart();
+  };
+  sync();
+  collapseButton?.addEventListener("click", () => {
+    collapsed = true;
+    save(SYS_MONITOR_COLLAPSED_KEY, true);
+    sync();
+  });
+  pillButton?.addEventListener("click", () => {
     collapsed = false;
-  }
-  root.classList.toggle("collapsed", collapsed);
-  collapseButton?.addEventListener("click", () => applyCollapsed(true));
-  expandButton?.addEventListener("click", () => applyCollapsed(false));
+    save(SYS_MONITOR_COLLAPSED_KEY, false);
+    sync();
+  });
+  expandToggle?.addEventListener("click", () => {
+    expanded = !expanded;
+    collapsed = false;
+    save(SYS_MONITOR_EXPANDED_KEY, expanded);
+    save(SYS_MONITOR_COLLAPSED_KEY, false);
+    sync();
+  });
+  window.addEventListener("resize", () => {
+    if (expanded && !collapsed) drawSysChart();
+  });
 
   const refresh = async () => {
     if (sysMonitorBusy || document.hidden) return;
@@ -2897,7 +3043,7 @@ function initSysMonitor() {
     }
   };
   refresh();
-  setInterval(refresh, 2000);
+  setInterval(refresh, SYS_SAMPLE_INTERVAL_MS);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) refresh();
   });
