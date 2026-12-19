@@ -670,6 +670,11 @@ button.small { padding: 5px 9px; font-size: 12px; }
   font-weight: 600;
 }
 
+.row .meta .file-duration.duration-pending {
+  color: var(--muted);
+  font-weight: 500;
+}
+
 .row.empty {
   justify-content: center;
   color: var(--muted);

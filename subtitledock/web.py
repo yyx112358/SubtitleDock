@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import stat as stat_mod
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -32,6 +33,7 @@ from .schemas import (
     ArtifactOut,
     BatchRequest,
     BatchResponse,
+    InboxDuration,
     InboxFile,
     JobOut,
     JobParams,
@@ -564,15 +566,24 @@ def create_app(
             "max_upload_mb": settings.max_upload_mb,
         }
 
-    def cached_duration(path: Path, size: int, mtime: float) -> float | None:
+    def cached_duration_lookup(
+        path: Path, size: int, mtime: float
+    ) -> tuple[bool, float | None]:
+        """Return ``(known, duration)`` from the in-memory duration cache."""
         key = str(path)
         with duration_lock:
             cached = duration_cache.get(key)
             if cached is not None and cached[0] == size and cached[1] == mtime:
-                return cached[2]
+                return True, cached[2]
+        return False, None
+
+    def cached_duration(path: Path, size: int, mtime: float) -> float | None:
+        known, duration = cached_duration_lookup(path, size, mtime)
+        if known:
+            return duration
         duration = probe_duration_seconds(path)
         with duration_lock:
-            duration_cache[key] = (size, mtime, duration)
+            duration_cache[str(path)] = (size, mtime, duration)
         return duration
 
     @app.get("/api/inbox", response_model=list[InboxFile])
@@ -580,7 +591,6 @@ def create_app(
         directory = mounter.inbox_path()
         if not directory.is_dir():
             return []
-        entries_info: list[tuple[Path, os.stat_result]] = []
         try:
             entries = list(directory.iterdir())
         except OSError as exc:
@@ -588,50 +598,69 @@ def create_app(
             return []
         active_paths = manager.store.active_input_paths()
         skipped_paths = manager.store.skipped_latest_input_paths()
+        seen_paths: set[str] = set()
+        entries_info: list[tuple[Path, os.stat_result, str]] = []
         for path in entries:
-            if path.name.startswith(".") or not path.is_file():
-                continue
-            if not settings.is_allowed_video(path.name):
-                continue
-            if str(path.resolve()) in active_paths:
+            if path.name.startswith(".") or not settings.is_allowed_video(path.name):
                 continue
             try:
                 stat = path.stat()
             except OSError:
                 continue
-            entries_info.append((path, stat))
+            if not stat_mod.S_ISREG(stat.st_mode):
+                continue
+            resolved = str(path.resolve())
+            if resolved in active_paths:
+                continue
+            entries_info.append((path, stat, resolved))
         if entries_info:
             processed_paths = manager.processed_input_paths(
-                {str(path.resolve()): stat for path, stat in entries_info}
+                {resolved: stat for _, stat, resolved in entries_info}
             )
             if processed_paths:
                 entries_info = [
-                    (path, stat)
-                    for path, stat in entries_info
-                    if str(path.resolve()) not in processed_paths
+                    item for item in entries_info if item[2] not in processed_paths
                 ]
         if not entries_info:
             return []
-        # Probing over SMB can take a moment; a few workers keep the list fast.
-        with ThreadPoolExecutor(max_workers=min(4, len(entries_info))) as pool:
-            durations = list(
-                pool.map(
-                    lambda item: cached_duration(item[0], item[1].st_size, item[1].st_mtime),
-                    entries_info,
+        files: list[InboxFile] = []
+        for path, stat, resolved in entries_info:
+            known, duration = cached_duration_lookup(
+                path, stat.st_size, stat.st_mtime
+            )
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            files.append(
+                InboxFile(
+                    name=path.name,
+                    size=stat.st_size,
+                    modified_at=stat.st_mtime,
+                    duration=duration if known else None,
+                    duration_pending=not known,
+                    skipped=resolved in skipped_paths,
                 )
             )
-        files = [
-            InboxFile(
-                name=path.name,
-                size=stat.st_size,
-                modified_at=stat.st_mtime,
-                duration=duration,
-                skipped=str(path.resolve()) in skipped_paths,
-            )
-            for (path, stat), duration in zip(entries_info, durations)
-        ]
         files.sort(key=lambda item: item.modified_at, reverse=True)
         return files
+
+    @app.get("/api/inbox/duration", response_model=InboxDuration)
+    def inbox_duration(name: str = Query(..., min_length=1)) -> InboxDuration:
+        """Probe one inbox file's duration on demand (called progressively)."""
+        path, relative = resolve_inbox_path(name)
+        try:
+            stat = path.stat()
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="本地视频文件夹中找不到该文件") from exc
+        known, duration = cached_duration_lookup(path, stat.st_size, stat.st_mtime)
+        if not known:
+            duration = cached_duration(path, stat.st_size, stat.st_mtime)
+            known = True
+        return InboxDuration(
+            name=relative,
+            duration=duration,
+            duration_pending=not known,
+        )
 
     @app.post("/api/jobs", response_model=JobOut)
     def submit_inbox(req: SubmitRequest):

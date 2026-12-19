@@ -354,7 +354,8 @@ node --check subtitledock/static/app.js
 | `POST` | `/api/nas/mount` | 提交 NAS 用户名/密码并挂载共享根（密码不回显） |
 | `GET` | `/api/nas/dirs?path=` | 列出共享内子文件夹（供网页选择收件箱） |
 | `POST` | `/api/nas/inbox` | 选择并保存共享内的收件箱子路径（不涉及凭据） |
-| `GET` | `/api/inbox` | 列出当前收件箱视频（大小、时长、修改时间、`skipped` 标记；隐藏排队/运行中任务及已完成且结果仍有效的视频） |
+| `GET` | `/api/inbox` | 立即列出当前收件箱视频（大小、修改时间、已缓存时长、`duration_pending`、`skipped` 标记；隐藏排队/运行中任务及已完成且结果仍有效的视频） |
+| `GET` | `/api/inbox/duration?name=...` | 按需探测单个收件箱视频时长并缓存（前端在列表渲染后并发调用以渐进显示时长） |
 | `POST` | `/api/jobs` | 提交收件箱中的单个视频（已有目标语言字幕时返回 409 `existing_subtitle`，加 `confirm_existing: true` 强制处理） |
 | `POST` | `/api/jobs/batch` | 批量提交（`skip_processed` 默认 `true`；已有目标字幕的视频记为 `reason="existing"`，`confirm_existing: true` 强制处理；返回 `jobs` + `skipped`） |
 | `POST` | `/api/jobs/upload` | 浏览器上传视频（适合小文件；支持 `confirm_existing` 表单字段） |

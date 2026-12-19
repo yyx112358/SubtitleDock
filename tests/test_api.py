@@ -885,8 +885,21 @@ def test_inbox_lists_video_duration(settings, sample_video):
         data = inbox.json()
         assert len(data) == 1
         assert data[0]["name"] == "sample video.mp4"
-        assert data[0]["duration"] is not None
-        assert 1.5 < data[0]["duration"] < 2.5
+        # Listing never probes over SMB: duration is filled in on demand.
+        assert data[0]["duration"] is None
+        assert data[0]["duration_pending"] is True
+        probed = client.get("/api/inbox/duration", params={"name": "sample video.mp4"})
+        assert probed.status_code == 200, probed.text
+        assert probed.json()["duration_pending"] is False
+        assert probed.json()["duration"] is not None
+        assert 1.5 < probed.json()["duration"] < 2.5
+        refreshed = client.get("/api/inbox").json()
+        assert refreshed[0]["duration_pending"] is False
+        assert 1.5 < refreshed[0]["duration"] < 2.5
+        missing = client.get("/api/inbox/duration", params={"name": "missing.mp4"})
+        assert missing.status_code == 404
+        invalid = client.get("/api/inbox/duration", params={"name": "../sample.mp4"})
+        assert invalid.status_code == 400
 
 
 def test_batch_skips_processed_videos_and_can_be_forced(settings):

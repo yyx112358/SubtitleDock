@@ -150,9 +150,18 @@ class InboxFile(BaseModel):
     size: int
     modified_at: float
     duration: float | None = None
+    # True when the duration is not cached yet and the client may request
+    # /api/inbox/duration for this file to probe it progressively.
+    duration_pending: bool = False
     # True when the most recent job for this video was skipped by the user;
     # the video stays in the candidate list marked as skipped.
     skipped: bool = False
+
+
+class InboxDuration(BaseModel):
+    name: str
+    duration: float | None = None
+    duration_pending: bool = False
 
 
 class ArtifactOut(BaseModel):

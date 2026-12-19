@@ -124,6 +124,10 @@ let lastJobsSnapshot = [];
 let lastActiveJobKey = "";
 let inboxLoading = false;
 let inboxReloadPending = false;
+let inboxGeneration = 0;
+let inboxProbeAbort = null;
+const inboxRows = new Map();
+const INBOX_PROBE_CONCURRENCY = 3;
 const lyricHistory = new Map();
 const LYRIC_IDLE_MS = 10000;
 const progressRates = new Map();
@@ -874,12 +878,25 @@ async function loadInbox() {
   }
   inboxLoading = true;
   const list = $("#inboxList");
+  inboxGeneration += 1;
+  const generation = inboxGeneration;
+  if (inboxProbeAbort) {
+    inboxProbeAbort.abort();
+    inboxProbeAbort = null;
+  }
   try {
     renderNasFolder();
     const files = await apiFetch("/api/inbox");
+    if (generation !== inboxGeneration) return;
     renderInbox(files);
+    if (Array.isArray(files)) {
+      const pending = files.filter((file) => file.duration_pending);
+      if (pending.length) void probeInboxDurations(pending, generation);
+    }
   } catch (err) {
-    list.replaceChildren(el("div", "row empty", `无法读取收件箱：${err.message}`));
+    if (generation === inboxGeneration) {
+      list.replaceChildren(el("div", "row empty", `无法读取收件箱：${err.message}`));
+    }
   } finally {
     inboxLoading = false;
     if (inboxReloadPending) {
@@ -889,9 +906,56 @@ async function loadInbox() {
   }
 }
 
+async function probeInboxDurations(files, generation) {
+  const controller = new AbortController();
+  inboxProbeAbort = controller;
+  let index = 0;
+  async function worker() {
+    while (generation === inboxGeneration && !controller.signal.aborted) {
+      const file = files[index];
+      index += 1;
+      if (!file) return;
+      try {
+        const data = await apiFetch(
+          `/api/inbox/duration?name=${encodeURIComponent(file.name)}`,
+          { signal: controller.signal }
+        );
+        if (generation !== inboxGeneration || controller.signal.aborted) return;
+        applyInboxDuration(file.name, data && data.duration);
+      } catch (err) {
+        if (generation !== inboxGeneration || controller.signal.aborted) return;
+        if (err && err.name === "AbortError") return;
+        applyInboxDuration(file.name, null);
+      }
+    }
+  }
+  const workerCount = Math.min(INBOX_PROBE_CONCURRENCY, files.length);
+  try {
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  } finally {
+    if (inboxProbeAbort === controller) inboxProbeAbort = null;
+  }
+}
+
+function applyInboxDuration(name, rawDuration) {
+  const row = inboxRows.get(name);
+  if (!row) return;
+  const slot = row.querySelector('[data-role="inbox-duration"]');
+  if (!slot) return;
+  const duration = Number(rawDuration);
+  if (Number.isFinite(duration) && duration > 0) {
+    slot.className = "file-duration";
+    slot.textContent = ` · 时长 ${formatSubtitleTime(duration, duration >= 3600)}`;
+  } else {
+    slot.className = "file-duration";
+    slot.textContent = "";
+  }
+}
+
 function renderInbox(files) {
   const list = $("#inboxList");
   list.replaceChildren();
+  inboxRows.clear();
   if (!files || files.length === 0) {
     const nasMode = Boolean(nasInfo && nasInfo.required);
     const emptyText =
@@ -913,12 +977,20 @@ function renderInbox(files) {
     const meta = el("div", "meta");
     meta.append(formatBytes(file.size));
     const duration = Number(file.duration);
-    if (Number.isFinite(duration) && duration > 0) {
-      meta.append(
-        " · ",
-        el("span", "file-duration", `时长 ${formatSubtitleTime(duration, duration >= 3600)}`)
-      );
-    }
+    const hasDuration = Number.isFinite(duration) && duration > 0;
+    const durationSlot = el(
+      "span",
+      hasDuration || !file.duration_pending
+        ? "file-duration"
+        : "file-duration duration-pending",
+      hasDuration
+        ? ` · 时长 ${formatSubtitleTime(duration, duration >= 3600)}`
+        : file.duration_pending
+          ? " · 时长探测中…"
+          : ""
+    );
+    durationSlot.dataset.role = "inbox-duration";
+    meta.append(durationSlot);
     meta.append(
       ` · ${new Date(file.modified_at * 1000).toLocaleString("zh-CN", { hour12: false })}`
     );
@@ -927,6 +999,7 @@ function renderInbox(files) {
     button.type = "button";
     button.addEventListener("click", () => submitInbox(file.name, button));
     row.append(info, button);
+    inboxRows.set(file.name, row);
     list.append(row);
   }
 }
