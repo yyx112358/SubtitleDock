@@ -23,6 +23,7 @@
 
 ### Changed
 
+- 字幕封装阶段实时进度：本地封装 ffmpeg 命令（替换模式与 MP4 模式）启用 `-progress pipe:1` 并按 `out_time_us` 回传百分比（替换模式 92→95 显示“正在本地封装字幕 xx%”，95→96 本地校验，96→99.5 写入 NAS 暂存并校验 xx%），不再长时间停在 92%；替换模式若在暂存写入阶段被中断/重启，已完成并通过本地校验的临时封装文件会被复用，避免重新读取源视频与重新封装。
 - 非 ASR 阶段提高并行度并支持配置：默认 worker 增至 `8`（`MAX_CONCURRENT_JOBS=8`），阶段门由单飞锁改为计数门：提取音频 `EXTRACT_CONCURRENCY=2`、LLM 翻译 `TRANSLATE_CONCURRENCY=3`、本地字幕封装 `MUX_CONCURRENCY=2`；GPU 语音识别仍全局串行（单一 `_inference_slot` + 最多 1 个预取任务）。
 - 替换模式封装锁只覆盖本地 ffmpeg 流复制与本地 ffprobe 校验，耗时的 NAS 暂存复制、SHA-256/ffprobe 校验与原子替换移到锁外，后续任务可在前一个任务上传 NAS 时开始本地封装；进度回调覆盖复制与回读阶段，任务卡细分显示“本地封装/本地校验/写入 NAS 暂存并校验（百分比）”。
 - 减少慢速共享读取：`CACHE_SOURCE_LOCAL=true`（默认）在提取阶段把源视频缓存到本地任务目录（空间不足或失败自动回退共享直读），提取音频与本地封装复用本地副本，避免从 NAS 读两遍；新增 `REPLACE_VERIFY_SHA256`（默认 `true`）可关闭替换前整文件回读哈希，仍校验文件大小与 ffprobe 流信息。

@@ -1019,3 +1019,77 @@ def test_pipeline_replace_reads_local_source_copy_for_extract_and_mux(
     assert local_copy.is_file()
     assert seen["extract"] == local_copy
     assert seen["mux"] == local_copy
+
+
+@requires_ffmpeg
+def test_pipeline_replace_reuses_verified_local_mux_after_interruption(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    _install_fake_asr(monkeypatch)
+    settings.preview_translation = False
+    nas_dir = tmp_path / "nas-resume-mux"
+    nas_dir.mkdir()
+    video = nas_dir / "resume.mp4"
+    shutil.copyfile(sample_video, video)
+    work_dir = tmp_path / "work-resume-mux"
+    work_dir.mkdir()
+    local_embed = work_dir / "subtitledock-embed.mp4"
+    local_embed.write_bytes(b"verified local mux")
+
+    def verify_ok(*args, **kwargs):
+        return probe_media(sample_video)
+
+    def fail_mux(*args, **kwargs):
+        raise AssertionError("completed local mux should be reused")
+
+    publish_called = {}
+
+    def fake_publish(source, original, *args, **kwargs):
+        publish_called["source"] = Path(source)
+        return Path(original).stat().st_size, Path(original).stat().st_mtime_ns
+
+    monkeypatch.setattr(pipeline, "verify_embedded_media", verify_ok)
+    monkeypatch.setattr(pipeline, "mux_embedded_local", fail_mux)
+    monkeypatch.setattr(pipeline, "publish_replaced_video", fake_publish)
+
+    from pathlib import Path
+
+    result = pipeline.run_pipeline(
+        video,
+        JobParams(target_lang="en", source_lang="en", output_mode="replace", mux=True),
+        settings,
+        work_dir,
+        tmp_path / "out-resume-mux",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    assert result.output_mode_actual == "replace"
+    assert publish_called["source"] == local_embed
+
+
+def test_local_source_copy_resumes_unchanged_partial_file(tmp_path):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"x" * 100)
+    dest = tmp_path / "source-cache.mp4"
+    partial = dest.with_name(dest.name + ".part")
+    meta = dest.with_name(dest.name + ".part.json")
+    partial.write_bytes(b"x" * 25)
+    meta.write_text(
+        json.dumps({"mtime_ns": source.stat().st_mtime_ns, "size": 100}),
+        encoding="utf-8",
+    )
+    events: list[float] = []
+    pipeline._cache_local_source(source, dest, 100, events.append, lambda: None)
+    assert dest.read_bytes() == source.read_bytes()
+    assert not partial.exists() and not meta.exists()
+    assert events[0] == 0.25
+    assert events[-1] == 1.0
+
+    # A stale partial file (source changed) must not be spliced: restart copy.
+    dest.unlink()
+    partial.write_bytes(b"y" * 25)
+    meta.write_text(json.dumps({"mtime_ns": -1, "size": 100}), encoding="utf-8")
+    events.clear()
+    pipeline._cache_local_source(source, dest, 100, events.append, lambda: None)
+    assert dest.read_bytes() == source.read_bytes()
+    assert events == [1.0]

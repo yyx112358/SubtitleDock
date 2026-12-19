@@ -507,6 +507,9 @@ def _mux_command(
         "-hide_banner",
         "-loglevel",
         "error",
+        "-progress",
+        "pipe:1",
+        "-nostats",
         "-i",
         str(input_path),
     ]
@@ -540,6 +543,8 @@ def mux_subtitles_into_mp4(
     tracks: list[EmbedSubtitleTrack],
     output_mp4: str | Path,
     media: MediaInfo,
+    progress_cb: Callable[[float], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> str:
     """Soft-mux one or more SRT tracks into a new MP4.
 
@@ -578,20 +583,18 @@ def mux_subtitles_into_mp4(
             video_args,
             audio_args,
         )
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-        except FileNotFoundError as exc:
-            raise PipelineError("封装 MP4 失败：找不到 FFmpeg") from exc
-        if proc.returncode == 0 and output_file.is_file() and output_file.stat().st_size > 0:
+        returncode, error_text = _run_ffmpeg_stream(
+            cmd,
+            cancel_check=cancel_check,
+            total_duration=media.duration,
+            progress_cb=progress_cb,
+        )
+        if returncode == 127:
+            raise PipelineError("封装 MP4 失败：找不到 FFmpeg")
+        if returncode == 0 and output_file.is_file() and output_file.stat().st_size > 0:
             logger.info("MP4 mux mode=%s tracks=%d", mode, len(tracks))
             return mode
-        last_error = _tail(proc.stderr)
+        last_error = _tail(error_text) if error_text else "FFmpeg 退出失败"
         logger.warning("MP4 mux mode=%s failed: %s", mode, last_error)
         if not reencodes:
             continue
@@ -688,6 +691,9 @@ def _replace_mux_command(
         "-hide_banner",
         "-loglevel",
         "error",
+        "-progress",
+        "pipe:1",
+        "-nostats",
         "-i",
         str(input_path),
     ]
@@ -717,35 +723,90 @@ def _replace_mux_command(
     return cmd
 
 
-def _run_cancellable(
-    cmd: list[str], cancel_check: Callable[[], None] | None, error_prefix: str
-) -> None:
+def _run_ffmpeg_stream(
+    cmd: list[str],
+    cancel_check: Callable[[], None] | None = None,
+    total_duration: float | None = None,
+    progress_cb: Callable[[float], None] | None = None,
+) -> tuple[int, str]:
+    """Run FFmpeg with ``-progress pipe:1`` and return (returncode, error text)."""
     try:
         proc = subprocess.Popen(
             cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
+            bufsize=1,
         )
-    except FileNotFoundError as exc:
-        raise ReplaceFallback(f"{error_prefix}：找不到 FFmpeg") from exc
-    stderr = ""
-    while True:
-        try:
-            _, stderr = proc.communicate(timeout=0.25)
-            break
-        except subprocess.TimeoutExpired:
+    except FileNotFoundError:
+        return 127, "找不到 FFmpeg"
+    total = float(total_duration or 0.0)
+    error_lines: list[str] = []
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
             if cancel_check is not None:
-                try:
-                    cancel_check()
-                except BaseException:
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.communicate()
-                    raise
-    if proc.returncode != 0:
+                cancel_check()
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("out_time_us="):
+                if total > 0 and progress_cb is not None:
+                    try:
+                        seconds = float(line.split("=", 1)[1]) / 1_000_000.0
+                    except ValueError:
+                        seconds = 0.0
+                    progress_cb(max(0.0, min(1.0, seconds / total)))
+            elif line.startswith(
+                (
+                    "out_time_ms=",
+                    "out_time=",
+                    "frame=",
+                    "fps=",
+                    "stream_0_",
+                    "bitrate=",
+                    "total_size=",
+                    "out_time_us=",
+                    "packet=",
+                    "speed=",
+                    "progress=",
+                    "dup_frames=",
+                    "drop_frames=",
+                )
+            ):
+                continue
+            else:
+                error_lines.append(line)
+        returncode = proc.wait()
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait()
+            except OSError:
+                pass
+        raise
+    return returncode, "\n".join(error_lines)
+
+
+def _run_cancellable(
+    cmd: list[str],
+    cancel_check: Callable[[], None] | None,
+    error_prefix: str,
+    total_duration: float | None = None,
+    progress_cb: Callable[[float], None] | None = None,
+) -> None:
+    returncode, stderr = _run_ffmpeg_stream(
+        cmd,
+        cancel_check=cancel_check,
+        total_duration=total_duration,
+        progress_cb=progress_cb,
+    )
+    if returncode == 127:
+        raise ReplaceFallback(f"{error_prefix}：找不到 FFmpeg")
+    if returncode != 0:
         raise ReplaceFallback(f"{error_prefix}：{_tail(stderr)}")
 
 
@@ -756,6 +817,7 @@ def mux_embedded_local(
     media: MediaInfo,
     codec: str,
     cancel_check: Callable[[], None] | None = None,
+    progress_cb: Callable[[float], None] | None = None,
 ) -> Path:
     """Mux subtitle tracks into a local stream-copied file; never touches the source."""
     input_file = Path(input_path)
@@ -764,7 +826,13 @@ def mux_embedded_local(
     if output_file.exists():
         output_file.unlink()
     cmd = _replace_mux_command(input_file, tracks, output_file, media, codec)
-    _run_cancellable(cmd, cancel_check, "内嵌字幕封装失败")
+    _run_cancellable(
+        cmd,
+        cancel_check,
+        "内嵌字幕封装失败",
+        total_duration=media.duration,
+        progress_cb=progress_cb,
+    )
     if not output_file.is_file() or output_file.stat().st_size <= 0:
         raise ReplaceFallback("内嵌字幕封装失败：没有生成有效的临时视频")
     return output_file

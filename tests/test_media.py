@@ -218,3 +218,46 @@ def test_publish_replaced_video_can_skip_sha256_and_reports_progress(
     assert original.read_bytes() == local.read_bytes()
     assert events == sorted(events)
     assert events[-1] == 1.0
+
+
+@requires_ffmpeg
+def test_local_mux_progress_reports_media_timeline(sample_video, tmp_path):
+    from subtitledock.media import mux_embedded_local
+
+    info = probe_media(sample_video)
+    srt = tmp_path / "progress.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+    track = EmbedSubtitleTrack(srt, "zh", "translation", "译文 · 简体中文", True)
+
+    replace_events: list[float] = []
+    embedded = tmp_path / "embedded.mp4"
+    mux_embedded_local(
+        sample_video,
+        [track],
+        embedded,
+        info,
+        "mov_text",
+        lambda: None,
+        replace_events.append,
+    )
+    assert embedded.is_file() and embedded.stat().st_size > 0
+    assert replace_events
+    assert replace_events == sorted(replace_events)
+    assert all(0.0 <= value <= 1.0 for value in replace_events)
+    assert replace_events[-1] > 0.5
+
+    mp4_events: list[float] = []
+    output = tmp_path / "progress-output.mp4"
+    mode = mux_subtitles_into_mp4(
+        sample_video,
+        [track],
+        output,
+        info,
+        progress_cb=mp4_events.append,
+        cancel_check=lambda: None,
+    )
+    assert mode == "copy"
+    assert output.is_file() and output.stat().st_size > 0
+    assert mp4_events
+    assert mp4_events == sorted(mp4_events)
+    assert mp4_events[-1] > 0.5

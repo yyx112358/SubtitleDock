@@ -463,13 +463,19 @@ function updateJobProgressDetail(card, job, now) {
     if (job.stage === "extracting") add(`提取音频进度 ${Math.round(fraction * 100)}%`);
     if (job.stage === "translating") add(`翻译进度 ${Math.round(fraction * 100)}%`);
     if (job.stage === "muxing") {
-      if (progress >= 96.0) {
-        const publishFraction = Math.max(0, Math.min(1, (progress - 96.0) / 3.5));
-        add(`正在写入 NAS 暂存并校验（${Math.round(publishFraction * 100)}%）`);
-      } else if (progress >= 95.0) {
-        add("正在本地校验封装结果");
+      if (job.params && job.params.output_mode === "replace") {
+        if (progress >= 96.0) {
+          const publishFraction = Math.max(0, Math.min(1, (progress - 96.0) / 3.5));
+          add(`正在写入 NAS 暂存并校验（${Math.round(publishFraction * 100)}%）`);
+        } else if (progress >= 95.0) {
+          add("正在本地校验封装结果");
+        } else {
+          const muxFraction = Math.max(0, Math.min(1, (progress - 92.0) / 2.8));
+          add(`正在本地封装字幕（${Math.round(muxFraction * 100)}%）`);
+        }
       } else {
-        add("正在本地封装字幕（流复制，不重编码）");
+        const muxFraction = Math.max(0, Math.min(1, (progress - 92.0) / 8.0));
+        add(`正在封装字幕（流复制，不重编码，${Math.round(muxFraction * 100)}%）`);
       }
     }
   }

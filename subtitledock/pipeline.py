@@ -124,13 +124,67 @@ def _cache_local_source(
     progress_cb: Callable[[float], None],
     cancel_check: CancelCheck,
 ) -> None:
-    """Copy the source video to a local temp path once (atomic on success)."""
+    """Copy the source video to a local temp path once (atomic on success).
+
+    An interrupted copy leaves ``.part`` (and a tiny metadata file recording
+    the source mtime/size); a later attempt resumes from it when the source is
+    unchanged, so a container restart does not discard minutes of NAS reads.
+    """
     partial = destination.with_name(destination.name + ".part")
+    meta_path = destination.with_name(destination.name + ".part.json")
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        done = 0
-        last_reported = -1.0
-        with source.open("rb") as fin, partial.open("wb") as fout:
+        try:
+            source_stat = source.stat()
+            source_mtime_ns = int(source_stat.st_mtime_ns)
+        except OSError:
+            source_mtime_ns = 0
+        resume_from = 0
+        if partial.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                size = partial.stat().st_size
+                if (
+                    isinstance(meta, dict)
+                    and int(meta.get("mtime_ns", -1)) == source_mtime_ns
+                    and int(meta.get("size", -1)) == total_size
+                    and 0 < size <= total_size
+                ):
+                    resume_from = size
+            except (OSError, ValueError, TypeError):
+                resume_from = 0
+        if resume_from <= 0:
+            try:
+                meta_path.write_text(
+                    json.dumps({"mtime_ns": source_mtime_ns, "size": total_size}),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+        if resume_from >= total_size > 0:
+            if partial.stat().st_size == total_size:
+                os.replace(partial, destination)
+                try:
+                    meta_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                progress_cb(1.0)
+                return
+            resume_from = 0
+        done = resume_from
+        last_reported = done / total_size if total_size > 0 else -1.0
+        if resume_from > 0:
+            logger.info(
+                "resuming local source copy for %s at %.1f%%",
+                source.name,
+                100.0 * resume_from / max(1, total_size),
+            )
+            progress_cb(last_reported)
+        with source.open("rb") as fin, partial.open(
+            "ab" if resume_from > 0 else "wb"
+        ) as fout:
+            if resume_from > 0:
+                fin.seek(resume_from)
             while True:
                 cancel_check()
                 chunk = fin.read(_SOURCE_COPY_CHUNK)
@@ -148,14 +202,22 @@ def _cache_local_source(
                 os.fsync(fout.fileno())
             except OSError:
                 pass
-        if done != total_size:
+        if done != total_size or partial.stat().st_size != total_size:
             raise PipelineError(
-                f"本地缓存源视频大小不一致（{done} / {total_size} 字节）"
+                f"本地缓存源视频大小不一致（{partial.stat().st_size} / {total_size} 字节）"
             )
         os.replace(partial, destination)
+        try:
+            meta_path.unlink(missing_ok=True)
+        except OSError:
+            pass
     except BaseException:
         try:
             partial.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            meta_path.unlink(missing_ok=True)
         except OSError:
             pass
         raise
@@ -995,26 +1057,46 @@ def run_pipeline(
                 media, target_lang, source_lang, len(embed_tracks)
             )
             try:
-                if local_embed.exists():
-                    local_embed.unlink()
-                with _exclusive_stage(
-                    Stage.MUXING,
-                    cancel_check,
-                    lambda: emit(Stage.MUXING, 92.0, waiting_for=Stage.MUXING.value),
-                    limit=settings.mux_concurrency,
-                ):
-                    emit(Stage.MUXING, 92.0, waiting_for="")
-                    mux_embedded_local(
-                        mux_input_path,
-                        embed_tracks,
-                        local_embed,
-                        media,
-                        codec,
-                        cancel_check,
-                    )
-                    emit(Stage.MUXING, 95.0)
-                    verify_embedded_media(local_embed, media, expected_subs)
+                local_ready = False
+                if local_embed.is_file() and local_embed.stat().st_size > 0:
+                    try:
+                        # Resume after an interruption during publishing: the
+                        # completed local mux can be verified and reused instead
+                        # of reading the source and muxing again.
+                        verify_embedded_media(local_embed, media, expected_subs)
+                        local_ready = True
+                    except ReplaceFallback:
+                        try:
+                            local_embed.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                if local_ready:
+                    logger.info("reusing verified local mux for %s", input_path.name)
+                    emit(Stage.MUXING, 95.0, waiting_for="")
                     emit(Stage.MUXING, 96.0)
+                else:
+                    with _exclusive_stage(
+                        Stage.MUXING,
+                        cancel_check,
+                        lambda: emit(Stage.MUXING, 92.0, waiting_for=Stage.MUXING.value),
+                        limit=settings.mux_concurrency,
+                    ):
+                        emit(Stage.MUXING, 92.0, waiting_for="")
+                        mux_embedded_local(
+                            mux_input_path,
+                            embed_tracks,
+                            local_embed,
+                            media,
+                            codec,
+                            cancel_check,
+                            lambda fraction: emit(
+                                Stage.MUXING,
+                                92.0 + 2.8 * max(0.0, min(1.0, fraction)),
+                            ),
+                        )
+                        emit(Stage.MUXING, 95.0)
+                        verify_embedded_media(local_embed, media, expected_subs)
+                        emit(Stage.MUXING, 96.0)
                 # Publishing to the share (slow sequential copy + read-back
                 # verification + atomic replace) deliberately runs outside the
                 # mux gate: other jobs may mux locally while this one uploads.
@@ -1071,6 +1153,10 @@ def run_pipeline(
                 embed_tracks,
                 mp4_path,
                 media,
+                progress_cb=lambda fraction: emit(
+                    Stage.MUXING, 92.0 + 8.0 * max(0.0, min(1.0, fraction))
+                ),
+                cancel_check=cancel_check,
             )
             if mode == "audio_reencoded":
                 warnings.append("原始音频编码无法直接放入 MP4，已自动将音频重新编码为 AAC。")
