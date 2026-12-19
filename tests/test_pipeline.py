@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import threading
 import time
 from dataclasses import replace
@@ -737,32 +738,189 @@ def test_pipeline_replace_embeds_subtitle_and_atomically_replaces_original(
     assert not list(nas_dir.glob(".*subtitledock-tmp-*"))
 
 
+def _make_container(sample_video, output, *extra: str):
+    ffmpeg = shutil.which("ffmpeg")
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(sample_video),
+            *extra,
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.returncode == 0, proc.stderr[-300:]
+    return output
+
+
+def test_unique_remux_target_avoids_existing_mp4(tmp_path):
+    video = tmp_path / "episode.ts"
+    video.write_bytes(b"x")
+    assert pipeline._unique_remux_target(video, "zh") == tmp_path / "episode.mp4"
+    (tmp_path / "episode.mp4").write_bytes(b"existing")
+    assert pipeline._unique_remux_target(video, "zh") == tmp_path / "episode.zh.mp4"
+    (tmp_path / "episode.zh.mp4").write_bytes(b"existing")
+    assert pipeline._unique_remux_target(video, "zh") == tmp_path / "episode.zh.2.mp4"
+
+
 @requires_ffmpeg
-def test_pipeline_replace_falls_back_to_sidecar_for_unsupported_container(
+def test_pipeline_replace_remuxes_avi_to_mp4_with_embedded_subtitles(
     settings, sample_video, tmp_path, monkeypatch
 ):
     _install_fake_asr(monkeypatch)
+    monkeypatch.setattr(pipeline, "LLMTranslator", _FakeTranslator)
     nas_dir = tmp_path / "nas-avi"
     nas_dir.mkdir()
     video = nas_dir / "legacy.avi"
-    shutil.copyfile(sample_video, video)
-    before = video.read_bytes()
+    _make_container(
+        sample_video, video, "-c:v", "mpeg4", "-q:v", "5", "-c:a", "mp2"
+    )
     settings.preview_translation = False
+    params = JobParams(target_lang="zh", source_lang="en", output_mode="replace", mux=True)
     result = pipeline.run_pipeline(
         video,
-        JobParams(target_lang="en", source_lang="en", output_mode="replace", mux=True),
+        params,
         settings,
         tmp_path / "work-avi",
         tmp_path / "out-avi",
         lambda *args, **kwargs: None,
         lambda: None,
     )
+    target = nas_dir / "legacy.mp4"
+    assert result.output_mode_actual == "replace"
+    assert result.result_path == str(target)
+    assert target.is_file()
+    assert not video.exists()
+    info = probe_media(target)
+    assert info.has_video and info.has_audio
+    assert info.subtitle_streams == 3
+    titles = " ".join(track.title for track in info.subtitle_tracks)
+    assert "原文" in titles and "译文" in titles and "双语" in titles
+    assert not list(nas_dir.glob("*.srt"))
+    assert not list(nas_dir.glob(".*subtitledock-tmp-*"))
+    assert result.result_size == target.stat().st_size
+    assert any("转封装为 MP4" in warning for warning in result.warnings)
+
+    # A forced rerun on the remuxed MP4 replaces the SubtitleDock tracks
+    # instead of stacking three more duplicates.
+    rerun = pipeline.run_pipeline(
+        target,
+        params,
+        settings,
+        tmp_path / "work-avi-rerun",
+        tmp_path / "out-avi-rerun",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    assert rerun.output_mode_actual == "replace"
+    assert rerun.result_path is None
+    assert probe_media(target).subtitle_streams == 3
+
+
+@requires_ffmpeg
+def test_pipeline_replace_remuxes_ts_with_stream_copy(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    _install_fake_asr(monkeypatch)
+    monkeypatch.setattr(pipeline, "LLMTranslator", _FakeTranslator)
+    nas_dir = tmp_path / "nas-ts"
+    nas_dir.mkdir()
+    video = nas_dir / "broadcast.ts"
+    _make_container(sample_video, video, "-c", "copy", "-f", "mpegts")
+    settings.preview_translation = False
+    result = pipeline.run_pipeline(
+        video,
+        JobParams(target_lang="zh", source_lang="en", output_mode="replace", mux=True),
+        settings,
+        tmp_path / "work-ts",
+        tmp_path / "out-ts",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    target = nas_dir / "broadcast.mp4"
+    assert result.output_mode_actual == "replace"
+    assert result.result_path == str(target)
+    assert target.is_file() and not video.exists()
+    info = probe_media(target)
+    assert info.has_video and info.has_audio
+    assert info.subtitle_streams == 3
+    assert not list(nas_dir.glob("*.srt"))
+    assert not any("重新编码" in warning for warning in result.warnings)
+
+
+@requires_ffmpeg
+def test_pipeline_replace_remux_publish_failure_keeps_original_and_falls_back(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    _install_fake_asr(monkeypatch)
+    monkeypatch.setattr(pipeline, "LLMTranslator", _FakeTranslator)
+    nas_dir = tmp_path / "nas-remux-fail"
+    nas_dir.mkdir()
+    video = nas_dir / "legacy.avi"
+    _make_container(
+        sample_video, video, "-c:v", "mpeg4", "-q:v", "5", "-c:a", "mp2"
+    )
+    before = video.read_bytes()
+    settings.preview_translation = False
+
+    def fail_publish(*args, **kwargs):
+        raise ReplaceFallback("模拟转封装发布失败")
+
+    monkeypatch.setattr(pipeline, "publish_replaced_video", fail_publish)
+    result = pipeline.run_pipeline(
+        video,
+        JobParams(target_lang="zh", source_lang="en", output_mode="replace", mux=True),
+        settings,
+        tmp_path / "work-remux-fail",
+        tmp_path / "out-remux-fail",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
     assert result.output_mode_actual == "fallback_sidecar"
     assert video.read_bytes() == before
-    sidecar = nas_dir / "legacy.en.srt"
-    assert sidecar.is_file()
-    assert any("回退为外挂 SRT" in warning for warning in result.warnings)
+    assert not (nas_dir / "legacy.mp4").exists()
+    assert (nas_dir / "legacy.en.srt").is_file()
+    assert (nas_dir / "legacy.zh.srt").is_file()
+    assert (nas_dir / "legacy.zh.bilingual.srt").is_file()
+    assert any("模拟转封装发布失败" in warning for warning in result.warnings)
     assert not list(nas_dir.glob(".*subtitledock-tmp-*"))
+
+
+@requires_ffmpeg
+def test_pipeline_replace_remux_can_be_disabled(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    _install_fake_asr(monkeypatch)
+    monkeypatch.setattr(pipeline, "LLMTranslator", _FakeTranslator)
+    nas_dir = tmp_path / "nas-remux-off"
+    nas_dir.mkdir()
+    video = nas_dir / "legacy.avi"
+    _make_container(
+        sample_video, video, "-c:v", "mpeg4", "-q:v", "5", "-c:a", "mp2"
+    )
+    before = video.read_bytes()
+    settings = settings.model_copy(update={"replace_remux_to_mp4": False})
+    result = pipeline.run_pipeline(
+        video,
+        JobParams(target_lang="zh", source_lang="en", output_mode="replace", mux=True),
+        settings,
+        tmp_path / "work-remux-off",
+        tmp_path / "out-remux-off",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    assert result.output_mode_actual == "fallback_sidecar"
+    assert video.read_bytes() == before
+    assert not (nas_dir / "legacy.mp4").exists()
+    assert (nas_dir / "legacy.zh.srt").is_file()
 
 
 @requires_ffmpeg

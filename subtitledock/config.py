@@ -44,6 +44,11 @@ class Settings(BaseSettings):
     # atomic swap. Very safe, but on a slow share it is another full read;
     # disabling still checks byte size and ffprobe stream layout.
     replace_verify_sha256: bool = True
+    # In replace mode, containers that cannot carry universal soft subtitles
+    # (AVI/TS/WMV/FLV/WebM) are remuxed to a sibling MP4 with mov_text
+    # subtitle tracks instead of falling back to three sidecar SRT files.
+    # Prefer stream copy; only re-encode audio/video when MP4 cannot hold it.
+    replace_remux_to_mp4: bool = True
 
     # Network / model download
     hf_endpoint: str | None = None

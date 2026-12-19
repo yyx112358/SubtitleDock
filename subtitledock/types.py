@@ -62,3 +62,6 @@ class PipelineResult:
     output_mode_actual: str | None = None
     result_size: int | None = None
     result_mtime_ns: int | None = None
+    # Final video path when replace mode changes the container/extension
+    # (for example AVI/TS remuxed to MP4 beside the original).
+    result_path: str | None = None

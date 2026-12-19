@@ -29,6 +29,7 @@ from .media import (
     mux_subtitles_into_mp4,
     probe_media,
     publish_replaced_video,
+    remuxed_verification_media,
     replace_subtitle_codec,
     verify_embedded_media,
 )
@@ -521,6 +522,22 @@ def _build_embed_tracks(
             title=f"双语 · {target_label} / {source_label}",
         ),
     ]
+
+
+def _unique_remux_target(input_path: Path, target_lang: str) -> Path:
+    """Pick a non-existing sibling MP4 name for a remuxed AVI/TS video."""
+    candidate = input_path.with_suffix(".mp4")
+    if not candidate.exists():
+        return candidate
+    stem = input_path.stem
+    candidate = input_path.with_name(f"{stem}.{target_lang}.mp4")
+    if not candidate.exists():
+        return candidate
+    for index in range(2, 1000):
+        candidate = input_path.with_name(f"{stem}.{target_lang}.{index}.mp4")
+        if not candidate.exists():
+            return candidate
+    raise PipelineError("无法为转封装 MP4 选择可用文件名")
 
 
 def run_pipeline(
@@ -1021,6 +1038,7 @@ def run_pipeline(
         actual_mode = "output_only"
     result_size: int | None = None
     result_mtime_ns: int | None = None
+    result_video_path: Path | None = None
 
     def write_sidecar_srts() -> list[Path]:
         written: list[Path] = []
@@ -1049,9 +1067,9 @@ def run_pipeline(
         codec = replace_subtitle_codec(mux_input_path)
         if not media.has_video:
             fallback_reason = "输入文件没有视频画面"
-        elif codec is None:
+        elif codec is None and not settings.replace_remux_to_mp4:
             fallback_reason = f"容器格式 {input_path.suffix or '未知'} 不支持通用软字幕内嵌"
-        if fallback_reason is None:
+        if fallback_reason is None and codec is not None:
             local_embed = work_dir / f"subtitledock-embed{input_path.suffix.lower()}"
             expected_subs = expected_embedded_subtitle_count(
                 media, target_lang, source_lang, len(embed_tracks)
@@ -1128,6 +1146,134 @@ def run_pipeline(
                     local_embed.unlink(missing_ok=True)
                 except OSError:
                     pass
+        elif fallback_reason is None:
+            # AVI/TS/WMV/FLV/WebM etc. cannot carry universal soft subtitles:
+            # remux (prefer stream copy) into a sibling MP4 with mov_text
+            # tracks instead of scattering three sidecar SRT files.
+            target_path = _unique_remux_target(input_path, target_lang)
+            local_remux = work_dir / "subtitledock-remux.mp4"
+            mode_path = work_dir / "subtitledock-remux.mode"
+            verify_media = remuxed_verification_media(media)
+            expected_subs = len(embed_tracks)
+            try:
+                local_ready = False
+                remux_mode: str | None = None
+                if local_remux.is_file() and local_remux.stat().st_size > 0:
+                    try:
+                        # Resume after an interruption during publishing.
+                        verify_embedded_media(local_remux, verify_media, expected_subs)
+                        local_ready = True
+                        if mode_path.is_file():
+                            remux_mode = mode_path.read_text(encoding="utf-8").strip() or None
+                    except OSError:
+                        local_ready = local_remux.is_file()
+                    except ReplaceFallback:
+                        try:
+                            local_remux.unlink(missing_ok=True)
+                            mode_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                if local_ready:
+                    logger.info("reusing verified local remux for %s", input_path.name)
+                    emit(Stage.MUXING, 95.0, waiting_for="")
+                    emit(Stage.MUXING, 96.0)
+                else:
+                    with _exclusive_stage(
+                        Stage.MUXING,
+                        cancel_check,
+                        lambda: emit(Stage.MUXING, 92.0, waiting_for=Stage.MUXING.value),
+                        limit=settings.mux_concurrency,
+                    ):
+                        emit(Stage.MUXING, 92.0, waiting_for="")
+                        remux_mode = mux_subtitles_into_mp4(
+                            mux_input_path,
+                            embed_tracks,
+                            local_remux,
+                            media,
+                            progress_cb=lambda fraction: emit(
+                                Stage.MUXING,
+                                92.0 + 2.8 * max(0.0, min(1.0, fraction)),
+                            ),
+                            cancel_check=cancel_check,
+                        )
+                        try:
+                            mode_path.write_text(remux_mode or "", encoding="utf-8")
+                        except OSError:
+                            pass
+                        emit(Stage.MUXING, 95.0)
+                        verify_embedded_media(local_remux, verify_media, expected_subs)
+                        emit(Stage.MUXING, 96.0)
+                logger.info(
+                    "remux replace: %s -> %s (mode=%s)",
+                    input_path.name,
+                    target_path.name,
+                    remux_mode or "resumed",
+                )
+                result_size, result_mtime_ns = publish_replaced_video(
+                    local_remux,
+                    input_path,
+                    media,
+                    expected_subs,
+                    work_dir.name or "job",
+                    cancel_check,
+                    lambda fraction: emit(
+                        Stage.MUXING, 96.0 + 3.5 * max(0.0, min(1.0, fraction))
+                    ),
+                    verify_sha256=settings.replace_verify_sha256,
+                    target_path=target_path,
+                    verify_media=verify_media,
+                )
+                # Publish is verified and atomic; only now retire the source.
+                removed_original = True
+                try:
+                    input_path.unlink()
+                except OSError as exc:
+                    removed_original = False
+                    logger.warning(
+                        "remux replace: published %s but cannot remove source %s: %s",
+                        target_path,
+                        input_path,
+                        exc,
+                    )
+                    warnings.append(
+                        f"已生成新 MP4，但未能删除原视频 {input_path.name}：{exc}"
+                    )
+                actual_mode = "replace"
+                result_video_path = target_path
+                if remux_mode == "audio_reencoded":
+                    warnings.append(
+                        "原始音频编码无法直接放入 MP4，转封装时已将音频重新编码为 AAC。"
+                    )
+                elif remux_mode == "video_reencoded":
+                    warnings.append(
+                        "原始视频编码无法直接放入 MP4，转封装时已重新编码视频和音频。"
+                    )
+                if media.video_streams > 1:
+                    warnings.append("原视频包含多个视频流，转封装为 MP4 时仅保留了主视频流。")
+                if removed_original:
+                    warnings.append(
+                        f"已将 {input_path.suffix or '原文件'} 转封装为 MP4 并内嵌字幕，"
+                        f"替换原文件：{target_path}"
+                    )
+                else:
+                    warnings.append(
+                        f"已将 {input_path.suffix or '原文件'} 转封装为 MP4 并内嵌字幕：{target_path}"
+                    )
+            except JobCancelled:
+                raise
+            except ReplaceFallback as exc:
+                fallback_reason = str(exc)
+            except PipelineError as exc:
+                fallback_reason = str(exc)
+            except Exception as exc:  # noqa: BLE001 - never risk the original
+                logger.exception("remux replace failed for %s; falling back", input_path.name)
+                fallback_reason = f"{type(exc).__name__}: {exc}"
+            finally:
+                for leftover in (local_remux, mode_path):
+                    try:
+                        leftover.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         if fallback_reason is not None:
             cancel_check()
             written = write_sidecar_srts()
@@ -1198,4 +1344,5 @@ def run_pipeline(
         output_mode_actual=actual_mode,
         result_size=result_size,
         result_mtime_ns=result_mtime_ns,
+        result_path=str(result_video_path) if result_video_path is not None else None,
     )

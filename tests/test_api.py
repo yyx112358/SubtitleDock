@@ -1877,3 +1877,49 @@ def test_job_out_exposes_wait_timing_fields(settings, tmp_path):
     assert job["waited_ms"] == 4500
     assert job["stage_waited_ms"] == 1500
     assert job["wait_started_at"] is None
+
+
+def test_uploaded_remuxed_video_is_kept_in_outputs(settings):
+    from pathlib import Path
+
+    settings.ensure_dirs()
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        source = Path(input_path)
+        target = source.with_suffix(".mp4")
+        target.write_bytes(b"remuxed-upload-video")
+        source.unlink()
+        stat = target.stat()
+        return PipelineResult(
+            artifacts=[],
+            warnings=["已将 .avi 转封装为 MP4 并内嵌字幕"],
+            detected_language="en",
+            translated=False,
+            output_mode_actual="replace",
+            result_size=stat.st_size,
+            result_mtime_ns=stat.st_mtime_ns,
+            result_path=str(target),
+        )
+
+    manager = JobManager(settings, runner=runner)
+    app = create_app(settings=settings, manager=manager)
+    options = json.dumps(
+        {"target_lang": "zh", "source_lang": "en", "output_mode": "replace"}
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/jobs/upload",
+            files=[("files", ("uploaded.avi", b"original", "video/x-msvideo"))],
+            data={"options": options},
+        )
+        assert response.status_code == 200, response.text
+        job_id = response.json()["jobs"][0]["id"]
+        finished = _wait_job(client, job_id)
+        assert finished["status"] == "done", finished
+        assert finished["output_mode_actual"] == "replace"
+        video = next(a for a in finished["artifacts"] if a["kind"] == "video")
+        assert video["name"].endswith(".mp4")
+        download = client.get(video["url"])
+        assert download.status_code == 200
+        assert download.content == b"remuxed-upload-video"
+        assert not list(settings.uploads_dir.rglob("*"))

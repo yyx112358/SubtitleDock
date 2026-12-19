@@ -1245,6 +1245,7 @@ def test_config_defaults_allow_non_asr_stage_parallelism():
     assert fields["mux_concurrency"].default == 2
     assert fields["cache_source_local"].default is True
     assert fields["replace_verify_sha256"].default is True
+    assert fields["replace_remux_to_mp4"].default is True
 
 
 def test_canceled_job_preserves_caches_and_can_restart(settings, tmp_path):
@@ -1496,3 +1497,49 @@ def test_store_migrates_wait_timing_columns(settings):
     with sqlite3.connect(str(settings.db_path)) as conn:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
     assert {"waited_ms", "stage_waited_ms", "wait_started_at"} <= columns
+
+
+def test_remux_replace_updates_job_path_to_new_mp4(settings, tmp_path):
+    settings.ensure_dirs()
+    input_file = tmp_path / "legacy.avi"
+    input_file.write_bytes(b"source")
+
+    def runner(input_path, params_arg, settings_arg, work_dir, output_dir, report, check_cancel):
+        mp4 = input_path.with_suffix(".mp4")
+        mp4.write_bytes(b"remuxed-video")
+        input_path.unlink()
+        stat = mp4.stat()
+        return PipelineResult(
+            artifacts=[],
+            warnings=["已将 .avi 转封装为 MP4 并内嵌字幕，替换原文件：" + str(mp4)],
+            detected_language="en",
+            translated=False,
+            output_mode_actual="replace",
+            result_size=stat.st_size,
+            result_mtime_ns=stat.st_mtime_ns,
+            result_path=str(mp4),
+        )
+
+    manager = JobManager(settings, runner=runner)
+    manager.start()
+    try:
+        params = JobParams(target_lang="zh", source_lang="en", output_mode="replace", mux=True)
+        record = manager.submit(params, input_file, "legacy.avi")
+        done = _wait_for(
+            lambda: (
+                job
+                if (job := manager.store.get(record.id))
+                and job.status == JobStatus.DONE
+                else None
+            )
+        )
+        target = tmp_path / "legacy.mp4"
+        assert done.input_path == str(target)
+        assert done.input_name == "legacy.mp4"
+        assert done.result_size == target.stat().st_size
+        assert str(target.resolve()) in manager.processed_input_paths()
+        again, reason = manager.submit_or_skip(params, target, "legacy.mp4")
+        assert again is None
+        assert reason == "done"
+    finally:
+        manager.shutdown()

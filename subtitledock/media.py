@@ -530,7 +530,12 @@ def _mux_command(
         *audio_codec,
         "-c:s",
         "mov_text",
-        *_subtitle_metadata_args(tracks, start_ordinal=0, handler_prefix="SubtitleDock "),
+        *_subtitle_metadata_args(
+            tracks,
+            start_ordinal=0,
+            title_suffix=SUBTITLEDOCK_TRACK_TITLE_SUFFIX,
+            handler_prefix="SubtitleDock ",
+        ),
         "-movflags",
         "+faststart",
         str(output_path),
@@ -663,6 +668,24 @@ def expected_embedded_subtitle_count(
 ) -> int:
     removed = _subtitledock_track_indices(media, target_lang, source_lang)
     return media.subtitle_streams - len(removed) + int(added_tracks)
+
+
+def remuxed_verification_media(original: MediaInfo) -> MediaInfo:
+    """Expected layout of a remuxed MP4: main video, original audio, new subs.
+
+    A remux into MP4 maps the primary video stream, all audio streams and the
+    freshly added subtitle tracks; secondary video/attachment/data streams and
+    old container subtitle tracks are intentionally not carried over.
+    """
+    return MediaInfo(
+        duration=original.duration,
+        has_video=original.has_video,
+        has_audio=original.has_audio,
+        video_streams=1 if original.has_video else 0,
+        audio_streams=original.audio_streams,
+        subtitle_streams=0,
+        subtitle_tracks=[],
+    )
 
 
 def _replace_mux_command(
@@ -905,8 +928,16 @@ def publish_replaced_video(
     cancel_check: Callable[[], None] | None = None,
     progress_cb: Callable[[float], None] | None = None,
     verify_sha256: bool = True,
+    *,
+    target_path: str | Path | None = None,
+    verify_media: MediaInfo | None = None,
 ) -> tuple[int, int | None]:
-    """Copy a locally verified video next to the original and atomically swap it.
+    """Copy a locally verified video next to the original and atomically publish it.
+
+    With no ``target_path`` the original file is atomically replaced. When
+    ``target_path`` is given (for example an AVI/TS remuxed to a sibling MP4)
+    the new file is published atomically without overwriting any existing
+    target; the caller removes the original only after this returns.
 
     The only temporary file written on the NAS/share is a hidden sequential
     staging copy. If anything fails or the job is cancelled, the staging copy
@@ -915,11 +946,18 @@ def publish_replaced_video(
     """
     source = Path(local_file)
     original = Path(original_path)
+    target = Path(target_path) if target_path is not None else original
+    same_target = os.path.normcase(str(target.absolute())) == os.path.normcase(
+        str(original.absolute())
+    )
+    if not same_target and target.exists():
+        raise ReplaceFallback(f"目标文件已存在：{target.name}")
     source_size = source.stat().st_size
     if source_size <= 0:
         raise ReplaceFallback("本地封装文件为空")
-    parent = original.parent
+    parent = target.parent
     copy_span = 0.8 if verify_sha256 else 0.96
+    verify_source = verify_media if verify_media is not None else original_media
     try:
         original_stat = original.stat()
         original_mode = original_stat.st_mode & 0o777
@@ -934,10 +972,11 @@ def publish_replaced_video(
         need_mb = (source_size + _MIN_FREE_MARGIN) / 1048576
         raise ReplaceFallback(f"NAS 剩余空间不足（替换前需要约 {need_mb:.0f} MB 可用空间）")
 
-    staging = parent / f".{original.name}.subtitledock-tmp-{token}-{uuid.uuid4().hex[:6]}"
+    staging = parent / f".{target.name}.subtitledock-tmp-{token}-{uuid.uuid4().hex[:6]}"
     logger.info(
-        "publish replace: copying %.1f MB local output to share staging (sha256=%s)",
+        "publish replace: copying %.1f MB local output to share staging -> %s (sha256=%s)",
         source_size / 1048576,
+        target.name,
         verify_sha256,
     )
     try:
@@ -978,26 +1017,29 @@ def publish_replaced_video(
             if expected_subtitles is not None
             else original_media.subtitle_streams + 1
         )
-        verify_embedded_media(staging, original_media, expected)
+        verify_embedded_media(staging, verify_source, expected)
         if progress_cb is not None:
             progress_cb(1.0)
         if cancel_check is not None:
             cancel_check()
+        if not same_target and target.exists():
+            raise ReplaceFallback(f"目标文件已存在：{target.name}")
         try:
-            os.replace(staging, original)
+            os.replace(staging, target)
         except OSError as exc:
-            raise ReplaceFallback(f"替换原视频失败：{exc}") from exc
+            action = "替换原视频" if same_target else "写入新视频"
+            raise ReplaceFallback(f"{action}失败：{exc}") from exc
         logger.info(
-            "publish replace: verified and atomically replaced %s (%.1f MB)",
-            original.name,
+            "publish replace: verified and atomically published %s (%.1f MB)",
+            target.name,
             source_size / 1048576,
         )
         try:
-            os.chmod(original, original_mode)
+            os.chmod(target, original_mode)
         except OSError:
             pass
         try:
-            stat = original.stat()
+            stat = target.stat()
             return stat.st_size, stat.st_mtime_ns
         except OSError:
             return source_size, None

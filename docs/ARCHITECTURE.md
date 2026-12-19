@@ -48,7 +48,7 @@ run_pipeline：
 - 发生翻译时固定生成三份 SRT：原文 `<stem>.<源语言>.srt`、译文 `<stem>.<目标语言>.srt`、双语 `<stem>.<目标语言>.bilingual.srt`；未翻译时只生成一份原文 SRT。产物通过 `Artifact.track` 区分 `source`/`translation`/`bilingual`。
 - `sidecar`：三份 SRT 写入输出目录并同时写到原视频同目录。
 - `mp4`：FFmpeg 生成三条 `mov_text` 软字幕新 MP4（默认译文轨），按需回退重编码音频/视频。
-- `replace`：仅支持 `MP4/MOV/M4V`（`mov_text`）和 `MKV`（`srt`），同样内嵌三条字幕轨。
+- `replace`：`MP4/MOV/M4V`（`mov_text`）和 `MKV`（`srt`）直接内嵌三条字幕轨；`AVI/TS/M2TS/WMV/FLV/WebM` 等先转封装为同目录 `<原名>.mp4`（`mux_subtitles_into_mp4`：优先流复制，失败依次回退 AAC 音频 / libx264+AAC 重编码，`mov_text` 字幕），校验并原子发布后删除原文件。目标 MP4 已存在时改用 `<原名>.<目标语言>.mp4` 不覆盖；`REPLACE_REMUX_TO_MP4=false` 或转封装/发布失败时回退 `sidecar` SRT。转封装结果通过 `PipelineResult.result_path` 回传，任务记录同步更新 `input_path/input_name` 到新 MP4，收件箱隐藏与重复检测跟随新路径。转封装只保留主视频、全部音轨与新增字幕轨。
 
 ### 替换原视频协议
 
@@ -60,6 +60,7 @@ run_pipeline：
 6. `os.replace(staging, original)` 同目录原子替换；恢复权限位（忽略失败）。
 7. 返回替换后的 `size` 与 `mtime_ns`，写入 `jobs.result_size/result_mtime_ns` 供批量跳过判断。
 8. 任意失败/取消都会在 `finally` 删除暂存与本地临时文件，原视频保持不变；`replace` 捕获普通异常后回退 `sidecar` SRT 并记录警告，`JobCancelled`/`JobRestart` 继续向上传播。
+9. 转封装分支使用本地 `subtitledock-remux.mp4` 与 `subtitledock-remux.mode`（记录 copy/audio_reencoded/video_reencoded 供警告与中断复用），通过同一 `publish_replaced_video(..., target_path=新MP4, verify_media=remuxed_verification_media(原媒体))` 写入隐藏暂存、校验并原子发布到新 MP4 路径，发布成功后再删除原 AVI/TS；删除失败会保留原文件并追加警告，但新 MP4 与任务记录仍有效。
 
 > 暂存文件不可避免：若直接覆盖原文件，断网/断电会损坏原视频。FFmpeg 的封装始终在本地完成，NAS 上只有一次顺序复制。
 

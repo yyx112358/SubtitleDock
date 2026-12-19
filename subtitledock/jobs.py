@@ -1943,11 +1943,18 @@ class JobManager:
                         raise JobRestart()
                     if event.is_set():
                         raise JobCancelled()
+                    result_extra: dict[str, object] = {}
                     if result.output_mode_actual == "replace":
                         # An uploaded copy is temporary and would normally be removed at
                         # job end. Keep the replaced video by moving it into the job's
-                        # downloadable output folder first.
-                        located = self._upload_copy_relative(record.input_path)
+                        # downloadable output folder first. Remuxed AVI/TS results live
+                        # at a new sibling .mp4 path reported via result_path.
+                        replaced_path = (
+                            Path(result.result_path)
+                            if result.result_path
+                            else Path(record.input_path)
+                        )
+                        located = self._upload_copy_relative(replaced_path)
                         if located is not None:
                             _, uploaded_path = located
                             suffix = uploaded_path.suffix.lower() or ".mp4"
@@ -1964,6 +1971,23 @@ class JobManager:
                                 logger.warning("cannot move replaced upload to output: %s", exc)
                                 result.warnings.append(
                                     f"替换成功，但无法把上传视频移到输出目录：{exc}"
+                                )
+                        elif result.result_path:
+                            new_path = Path(result.result_path)
+                            try:
+                                changed = new_path.resolve() != Path(
+                                    record.input_path
+                                ).resolve()
+                            except OSError:
+                                changed = str(new_path) != record.input_path
+                            if changed:
+                                # Follow the renamed result so inbox hiding and
+                                # duplicate detection apply to the new MP4.
+                                result_extra["input_path"] = str(new_path)
+                                result_extra["input_name"] = (
+                                    Path(record.input_name)
+                                    .with_suffix(new_path.suffix)
+                                    .as_posix()
                                 )
                     if job_id in self._restart_flags:
                         raise JobRestart()
@@ -1988,6 +2012,7 @@ class JobManager:
                         result_mtime_ns=result.result_mtime_ns,
                         error=None,
                         finished_at=utc_now_iso(),
+                        **result_extra,
                     )
                     logger.info(
                         "job %s done: %s artifacts=%d",
