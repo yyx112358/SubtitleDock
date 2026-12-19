@@ -1413,6 +1413,8 @@ def test_stage_lock_wait_is_excluded_from_elapsed_time(settings, tmp_path, monke
     input_file = tmp_path / "waiting.mp4"
     input_file.write_bytes(b"source")
     snapshots: list[dict[str, object]] = []
+    mux_wait_reached = threading.Event()
+    release_mux_wait = threading.Event()
 
     def runner(input_path, params_arg, settings_arg, work_dir, output_dir, report, check_cancel):
         report(Stage.EXTRACTING, 2.0, waiting_for="extracting")
@@ -1426,6 +1428,10 @@ def test_stage_lock_wait_is_excluded_from_elapsed_time(settings, tmp_path, monke
         report(Stage.TRANSLATING, 72.0, waiting_for="")
         report(Stage.MUXING, 92.0, waiting_for="muxing")
         clock[0] += timedelta(milliseconds=500)
+        # Hold the job in its transient waiting state until the test inspects
+        # the persisted record; polling without this gate is racy on fast CI.
+        mux_wait_reached.set()
+        assert release_mux_wait.wait(5.0)
         out = output_dir / "out.srt"
         out.write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n", encoding="utf-8")
         return PipelineResult(
@@ -1446,21 +1452,20 @@ def test_stage_lock_wait_is_excluded_from_elapsed_time(settings, tmp_path, monke
         # Inspect the persisted record while the job is still waiting inside
         # its runner: paused time is closed waits only; the open wait start is
         # exposed so clients can freeze their timer.
-        deadline = time.time() + 3.0
-        while time.time() < deadline:
-            current = manager.store.get(job.id)
-            if current and current.waiting_for == "muxing":
-                snapshots.append(
-                    {
-                        "waiting_for": current.waiting_for,
-                        "waited_ms": current.waited_ms,
-                        "stage_waited_ms": current.stage_waited_ms,
-                        "wait_started_at": current.wait_started_at,
-                    }
-                )
-                break
-            time.sleep(0.01)
-        assert snapshots, "job never reported the muxing wait"
+        assert mux_wait_reached.wait(3.0), "job never reported the muxing wait"
+        current = manager.store.get(job.id)
+        assert current is not None
+        if current.waiting_for == "muxing":
+            snapshots.append(
+                {
+                    "waiting_for": current.waiting_for,
+                    "waited_ms": current.waited_ms,
+                    "stage_waited_ms": current.stage_waited_ms,
+                    "wait_started_at": current.wait_started_at,
+                }
+            )
+        release_mux_wait.set()
+        assert snapshots, "job never persisted the muxing wait state"
         assert snapshots[0]["waiting_for"] == "muxing"
         assert snapshots[0]["waited_ms"] == 6000
         assert snapshots[0]["stage_waited_ms"] == 0
@@ -1479,6 +1484,7 @@ def test_stage_lock_wait_is_excluded_from_elapsed_time(settings, tmp_path, monke
         assert done.waited_ms == 6500
         assert done.stage_waited_ms == 500
     finally:
+        release_mux_wait.set()
         manager.shutdown()
 
 
