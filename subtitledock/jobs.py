@@ -1502,7 +1502,16 @@ class JobManager:
             if record.status not in (JobStatus.FAILED, JobStatus.CANCELED):
                 return record, "not_failed", False
             source = Path(record.input_path)
-            if not source.is_file():
+            try:
+                source_exists = source.is_file()
+            except OSError:
+                # A stale/broken CIFS mount raises OSError (e.g. Errno 112
+                # "Host is down") instead of returning False. Treat it as a
+                # missing source for this single job rather than letting it
+                # abort the whole batch retry.
+                logger.warning("retry: cannot stat source for %s (NAS mount issue?)", job_id)
+                return record, "source_missing", False
+            if not source_exists:
                 return record, "source_missing", False
             reused = self._restore_retry_cache(record, source)
             self.store.update(
@@ -1560,7 +1569,13 @@ class JobManager:
         reused = 0
         skipped = 0
         for job_id in self.store.ids_by_status(JobStatus.FAILED):
-            record, action, transcript_reused = self.retry_failed_job(job_id)
+            try:
+                record, action, transcript_reused = self.retry_failed_job(job_id)
+            except OSError:
+                # One job's stale NAS path must not abort the entire batch.
+                logger.warning("retry failed job %s: source unreachable, skipping", job_id)
+                skipped += 1
+                continue
             if record is not None and action == "queued":
                 retried += 1
                 if transcript_reused:

@@ -68,6 +68,9 @@ def test_mount_uses_temporary_credentials_file_and_removes_it(tmp_path, monkeypa
     ]
     assert "vers=3.1.1" in observed["options"]
     assert "iocharset=utf8" in observed["options"]
+    # nosharesock forces a fresh TCP socket so a stale NAS connection is never
+    # reused after a dropout (which otherwise fails with "Host is down").
+    assert "nosharesock" in observed["options"]
     # The temporary credentials file is gone right after mount returns.
     assert list(cred_dir.iterdir()) == []
 

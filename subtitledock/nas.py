@@ -443,7 +443,13 @@ class NasMounter:
             try:
                 options = (
                     f"credentials={cred_path},vers={smb_vers},iocharset=utf8,"
-                    "uid=0,gid=0,file_mode=0777,dir_mode=0777"
+                    "uid=0,gid=0,file_mode=0777,dir_mode=0777,"
+                    # Force a fresh TCP connection instead of reusing a shared
+                    # socket. After a NAS dropout the kernel can cache a dead
+                    # socket and reuse it for remounts, which fails with
+                    # "Server abruptly closed the connection" (EPIPE/-112)
+                    # even though the host is reachable. nosharesock avoids it.
+                    "nosharesock"
                 )
                 completed = subprocess.run(
                     ["mount", "-t", "cifs", unc, str(self._mountpoint), "-o", options],

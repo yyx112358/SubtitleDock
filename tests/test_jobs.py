@@ -1660,3 +1660,50 @@ def test_cancel_interrupts_paused_job(settings, tmp_path):
     finally:
         manager.resume()
         manager.shutdown()
+
+
+def test_retry_handles_stale_nas_path_without_crashing(settings, tmp_path, monkeypatch):
+    """A broken CIFS mount makes Path.is_file() raise OSError (Errno 112).
+
+    Both retry_failed_job (single) and retry_failed_jobs (batch) must treat
+    that as a missing source / skip instead of aborting with an exception —
+    otherwise one stale path breaks the entire batch retry.
+    """
+    settings.ensure_dirs()
+    input_file = tmp_path / "stale.mp4"
+    input_file.write_bytes(b"x")
+    store = JobStore(settings.db_path)
+    store.initialize()
+    now = utc_now_iso()
+    record = JobRecord(
+        id="stale-nas-job",
+        status=JobStatus.FAILED,
+        stage=Stage.PROBING,
+        progress=10.0,
+        input_path=str(input_file),
+        input_name="stale.mp4",
+        params=JobParams(),
+        error="输入文件不存在：/inbox/stale.mp4",
+        created_at=now,
+        updated_at=now,
+    )
+    store.create(record)
+
+    real_is_file = Path.is_file
+
+    def raising_is_file(self):
+        if str(self) == str(input_file):
+            raise OSError(112, "Host is down")
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", raising_is_file)
+
+    manager = JobManager(settings, runner=lambda *a, **k: None)
+    result, action, reused = manager.retry_failed_job(record.id)
+    assert action == "source_missing"
+    assert result is not None and result.status == JobStatus.FAILED
+
+    # Batch retry must not raise; the stale job is skipped.
+    retried, reused_n, skipped = manager.retry_failed_jobs()
+    assert retried == 0
+    assert skipped >= 1

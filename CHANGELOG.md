@@ -43,6 +43,8 @@
 
 ### Fixed
 
+- 修复 NAS 断联后容器内 CIFS 挂载无法恢复、进而触发任务大量误判失败与 Docker stale task 卡死的问题：挂载选项新增 `nosharesock`，强制每次挂载使用新的 TCP 连接，避免内核复用断联后残留的失效 socket（表现为 `Server abruptly closed the connection` / `Host is down`），使应用自动重挂与容器重启后重挂都能成功；同时把 NAS 地址从 mDNS 主机名改为固定的 `192.168.0.115`，消除主机名解析/staging 反复失效。
+- 修复 NAS 挂载失效时“重试失败”接口整体 500 的问题：`retry_failed_job` 对源文件 `stat` 抛出的 `OSError`（如 `Errno 112 Host is down`）按源文件缺失处理，`retry_failed_jobs` 批量循环对单个任务的异常跳过而非中断，使一批失败任务中个别路径失效时其余任务仍能正常重试。
 - 修复重试失败任务（及重启续跑）时进度回退到 0% 且仍需等待语音识别的问题：命中有效转录缓存的任务跳过音频提取与 ASR 阶段，进度从 65% 继续并直接进入翻译；重试时保留已有进度、优先排到队列前面并在卡片标记“已复用识别结果，待翻译”。调度器将串行 ASR 槽位改为启动前预占：只有真正需要识别的任务占用槽位，等待识别的任务留在排队中不占用 worker，缓存命中的翻译任务可立即执行；ASR 结束后立即释放槽位让下一个任务开始识别，翻译阶段可并发进行。新增缓存复用流水线测试与快车道调度测试。
 - 修复 Docker 内 LLM 全部失败（`ConnectError: [Errno 111] Connection refused`）：Docker Desktop 继承 Windows 系统代理 `127.0.0.1:7890` 并将宿主机回环代理注入容器，代理未监听时容器内请求全被拒；翻译客户端现忽略 `127.0.0.1/localhost` 回环代理变量，新增 `LLM_PROXY` 可显式指定宿主机代理（如 `http://host.docker.internal:7890`），并在 README 说明需启动代理或关闭系统代理后重启 Docker Desktop。
 - 修复已完成任务卡片里三条字幕轨按钮都显示为“查看字幕 / 下载 SRT”的问题：任务记录读取时补回 `Artifact.track`，前端同时对缺少 `track` 的旧接口返回按字幕文件名推断原文/译文/双语标签。
