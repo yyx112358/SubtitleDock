@@ -283,6 +283,21 @@
             <button type="button" class="danger compact" id="stopAllBtn" title="停止所有排队中和运行中的任务">全部停止</button>
           </div>
         </div>
+        <div class="job-filters">
+          <div class="job-filter-chips" id="jobFilterChips" role="group" aria-label="按状态筛选任务">
+            <button type="button" class="filter-chip active" data-filter="all" aria-pressed="true">全部 <span class="filter-count">0</span></button>
+            <button type="button" class="filter-chip" data-filter="running" aria-pressed="false">运行中 <span class="filter-count">0</span></button>
+            <button type="button" class="filter-chip" data-filter="queued" aria-pressed="false">排队中 <span class="filter-count">0</span></button>
+            <button type="button" class="filter-chip" data-filter="done" aria-pressed="false">已完成 <span class="filter-count">0</span></button>
+            <button type="button" class="filter-chip" data-filter="failed" aria-pressed="false">失败 <span class="filter-count">0</span></button>
+            <button type="button" class="filter-chip" data-filter="canceled" aria-pressed="false">已取消 <span class="filter-count">0</span></button>
+            <button type="button" class="filter-chip" data-filter="skipped" aria-pressed="false">已跳过 <span class="filter-count">0</span></button>
+          </div>
+          <div class="job-filter-search">
+            <input type="search" id="jobSearchInput" placeholder="搜索文件名或任务 ID" autocomplete="off" spellcheck="false" aria-label="搜索任务">
+            <button type="button" class="ghost small hidden" id="jobSearchClear" title="清除搜索">清除</button>
+          </div>
+        </div>
         <div id="jobList" class="job-list"></div>
       </section>
     </main>

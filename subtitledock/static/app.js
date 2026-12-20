@@ -130,6 +130,11 @@ let refreshingJobs = false;
 let lastJobsSignature = "";
 let lastJobsSnapshot = [];
 let lastActiveJobKey = "";
+const JOB_FILTER_STORAGE_KEY = "subtitledock.jobFilter.v1";
+const JOB_STATUS_FILTERS = ["all", "running", "queued", "done", "failed", "canceled", "skipped"];
+const JOB_LIST_LIMIT = 200;
+let jobStatusFilter = "all";
+let jobSearchQuery = "";
 let inboxLoading = false;
 let inboxReloadPending = false;
 let inboxGeneration = 0;
@@ -1318,11 +1323,121 @@ function orderJobsForDisplay(jobs) {
     .map((item) => item.job);
 }
 
-function renderJobs(jobs) {
+function filterJobs(jobs) {
+  const query = jobSearchQuery.trim().toLowerCase();
+  return (jobs || []).filter((job) => {
+    if (jobStatusFilter !== "all" && job.status !== jobStatusFilter) return false;
+    if (!query) return true;
+    const haystack = `${job.input_name || ""}\n${job.id || ""}`.toLowerCase();
+    return haystack.includes(query);
+  });
+}
+
+function jobListSignature(jobs) {
+  return `${jobStatusFilter}\n${jobSearchQuery.trim().toLowerCase()}\n${jobs
+    .map((job) => jobStructureKey(job))
+    .join("\n")}`;
+}
+
+function syncJobFilterChips() {
+  document.querySelectorAll("#jobFilterChips [data-filter]").forEach((button) => {
+    const active = button.dataset.filter === jobStatusFilter;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+}
+
+function updateJobSearchClear() {
+  const clear = $("#jobSearchClear");
+  if (clear) clear.classList.toggle("hidden", !jobSearchQuery);
+}
+
+function persistJobStatusFilter() {
+  try {
+    localStorage.setItem(JOB_FILTER_STORAGE_KEY, jobStatusFilter);
+  } catch (err) {
+    /* ignore storage failures */
+  }
+}
+
+function renderJobsFromSnapshot() {
+  const jobs = lastJobsSnapshot;
+  const visible = filterJobs(jobs);
+  renderJobs(jobs);
+  lastJobsSignature = jobListSignature(visible);
+  updateJobsHeader(jobs);
+  updateTimers();
+}
+
+function setJobStatusFilter(filter) {
+  if (!JOB_STATUS_FILTERS.includes(filter) || filter === jobStatusFilter) return;
+  jobStatusFilter = filter;
+  persistJobStatusFilter();
+  syncJobFilterChips();
+  renderJobsFromSnapshot();
+}
+
+function clearJobFilters() {
+  jobStatusFilter = "all";
+  jobSearchQuery = "";
+  const input = $("#jobSearchInput");
+  if (input) input.value = "";
+  updateJobSearchClear();
+  syncJobFilterChips();
+  persistJobStatusFilter();
+  renderJobsFromSnapshot();
+}
+
+function initJobFilters() {
+  try {
+    const saved = localStorage.getItem(JOB_FILTER_STORAGE_KEY);
+    if (saved && JOB_STATUS_FILTERS.includes(saved)) jobStatusFilter = saved;
+  } catch (err) {
+    /* ignore storage failures */
+  }
+  const chips = $("#jobFilterChips");
+  if (chips) {
+    chips.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-filter]");
+      if (button) setJobStatusFilter(button.dataset.filter);
+    });
+  }
+  const input = $("#jobSearchInput");
+  if (input) {
+    input.addEventListener("input", () => {
+      jobSearchQuery = input.value || "";
+      updateJobSearchClear();
+      renderJobsFromSnapshot();
+    });
+  }
+  $("#jobSearchClear")?.addEventListener("click", () => {
+    if (!input) return;
+    jobSearchQuery = "";
+    input.value = "";
+    updateJobSearchClear();
+    renderJobsFromSnapshot();
+    input.focus();
+  });
+  syncJobFilterChips();
+  updateJobSearchClear();
+}
+
+function renderJobs(allJobs) {
   const list = $("#jobList");
   list.replaceChildren();
-  if (!jobs || jobs.length === 0) {
+  if (!allJobs || allJobs.length === 0) {
     list.append(el("div", "empty-state", "还没有任务。"));
+    return;
+  }
+  const jobs = filterJobs(allJobs);
+  if (jobs.length === 0) {
+    const empty = el("div", "empty-state");
+    empty.append(el("div", "", "没有符合筛选条件的任务。"));
+    const reset = el("button", "ghost small", "清除筛选");
+    reset.type = "button";
+    reset.addEventListener("click", clearJobFilters);
+    empty.append(reset);
+    list.append(empty);
     return;
   }
   for (const job of orderJobsForDisplay(jobs)) {
@@ -2093,6 +2208,11 @@ function updateJobsHeader(jobs) {
   if (counts.skipped) parts.push(`已跳过 ${counts.skipped}`);
   const summary = $("#jobsSummary");
   if (summary) summary.textContent = parts.length ? `共 ${jobs.length} 个 · ${parts.join(" · ")}` : "暂无任务";
+  const filterCounts = { all: jobs.length, ...counts };
+  document.querySelectorAll("#jobFilterChips [data-filter]").forEach((button) => {
+    const count = button.querySelector(".filter-count");
+    if (count) count.textContent = String(filterCounts[button.dataset.filter] || 0);
+  });
   const stopAll = $("#stopAllBtn");
   if (stopAll) stopAll.disabled = counts.queued + counts.running === 0;
   const retryFailed = $("#retryFailedBtn");
@@ -2109,7 +2229,7 @@ async function refreshJobs() {
   if (nasLocked || refreshingJobs) return;
   refreshingJobs = true;
   try {
-    const jobs = await apiFetch("/api/jobs?limit=50");
+    const jobs = await apiFetch(`/api/jobs?limit=${JOB_LIST_LIMIT}`);
     lastJobsSnapshot = jobs;
     const activeJobKey = jobs
       .filter((job) => job.status === "queued" || job.status === "running")
@@ -2125,7 +2245,8 @@ async function refreshJobs() {
     for (const job of jobs) updateProgressRate(job);
     pruneProgressRates(jobs);
     pruneLyricHistory(jobs);
-    const signature = jobs.map((job) => jobStructureKey(job)).join("\n");
+    const visibleJobs = filterJobs(jobs);
+    const signature = jobListSignature(visibleJobs);
     if (signature !== lastJobsSignature) {
       renderJobs(jobs);
       lastJobsSignature = signature;
@@ -3196,6 +3317,7 @@ async function init() {
   initPreviewWindow();
   initEditJobDialog();
   initSysMonitor();
+  initJobFilters();
   $("#nasLoginForm").addEventListener("submit", handleNasLogin);
   $("#nasForgetBtn")?.addEventListener("click", forgetNasCredentials);
   $("#jobForm").addEventListener("submit", handleUpload);
