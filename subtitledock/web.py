@@ -921,7 +921,7 @@ def create_app(
 
     @app.get("/api/jobs/page", response_model=JobPageOut)
     def list_jobs_page(
-        limit: int = Query(default=200, ge=1, le=5000),
+        limit: int = Query(default=100, ge=1, le=5000),
         offset: int = Query(default=0, ge=0),
         status: str = Query(default="all"),
         q: str = Query(default=""),

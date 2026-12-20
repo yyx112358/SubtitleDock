@@ -132,8 +132,8 @@ let lastJobsSnapshot = [];
 let lastActiveJobKey = "";
 const JOB_FILTER_STORAGE_KEY = "subtitledock.jobFilter.v1";
 const JOB_STATUS_FILTERS = ["all", "running", "queued", "done", "failed", "canceled", "skipped"];
-const JOB_PAGE_SIZE = 200;
-let jobLoadedLimit = JOB_PAGE_SIZE;
+const JOB_PAGE_SIZE = 100;
+let jobPageIndex = 0;
 let jobTotalCount = 0;
 let jobCounts = { all: 0, running: 0, queued: 0, done: 0, failed: 0, canceled: 0, skipped: 0 };
 let jobFooterKey = "";
@@ -1364,49 +1364,72 @@ function persistJobStatusFilter() {
 }
 
 function currentJobQueryKey() {
-  return `${jobStatusFilter}\n${jobSearchQuery.trim()}\n${jobLoadedLimit}`;
+  return `${jobStatusFilter}\n${jobSearchQuery.trim()}\n${jobPageIndex}`;
+}
+
+function jobPageCount() {
+  return Math.max(1, Math.ceil(jobTotalCount / JOB_PAGE_SIZE));
 }
 
 function resetJobListWindow() {
-  jobLoadedLimit = JOB_PAGE_SIZE;
+  jobPageIndex = 0;
   lastJobsSignature = "";
   refreshJobs();
 }
 
-function loadMoreJobs(showAll) {
-  if (!jobTotalCount) return;
-  const next = showAll
-    ? jobTotalCount
-    : Math.min(jobTotalCount, jobLoadedLimit + JOB_PAGE_SIZE);
-  if (next <= jobLoadedLimit) return;
-  jobLoadedLimit = next;
+function goToJobPage(index) {
+  const pages = jobPageCount();
+  const next = Math.max(0, Math.min(pages - 1, index));
+  if (next === jobPageIndex) return;
+  jobPageIndex = next;
+  lastJobsSignature = "";
   refreshJobs();
+}
+
+function pageNavButton(label, target, disabled) {
+  const button = el("button", "ghost small", label);
+  button.type = "button";
+  button.disabled = disabled;
+  if (!disabled) button.addEventListener("click", () => goToJobPage(target));
+  return button;
 }
 
 function renderJobListFooter(shown) {
   const footer = $("#jobListFooter");
   if (!footer) return;
-  const key = `${shown}|${jobTotalCount}|${jobCounts.all}|${jobStatusFilter}|${jobSearchQuery.trim()}`;
+  const pages = jobPageCount();
+  const key = `${shown}|${jobTotalCount}|${jobPageIndex}|${pages}|${jobStatusFilter}|${jobSearchQuery.trim()}`;
   if (key === jobFooterKey) return;
   jobFooterKey = key;
   footer.replaceChildren();
-  if (!jobCounts.all || shown === 0) {
+  if (!jobTotalCount) {
     footer.classList.add("hidden");
     return;
   }
-  footer.append(el("span", "muted", `已显示 ${shown} / ${jobTotalCount} 个`));
-  if (shown < jobTotalCount) {
-    const more = el(
-      "button",
-      "ghost small",
-      `加载更多（${Math.min(JOB_PAGE_SIZE, jobTotalCount - shown)} 个）`
+  const atStart = jobPageIndex === 0;
+  const atEnd = jobPageIndex >= pages - 1;
+  footer.append(
+    el("span", "muted", `当前列表共 ${jobTotalCount} 个 · 第 ${jobPageIndex + 1} / ${pages} 页`)
+  );
+  if (pages > 1) {
+    const select = document.createElement("select");
+    select.className = "job-page-select";
+    select.setAttribute("aria-label", "选择页码");
+    for (let i = 0; i < pages; i += 1) {
+      const option = document.createElement("option");
+      option.value = String(i);
+      option.textContent = `第 ${i + 1} 页`;
+      if (i === jobPageIndex) option.selected = true;
+      select.append(option);
+    }
+    select.addEventListener("change", () => goToJobPage(Number(select.value)));
+    footer.append(
+      pageNavButton("首页", 0, atStart),
+      pageNavButton("上一页", jobPageIndex - 1, atStart),
+      select,
+      pageNavButton("下一页", jobPageIndex + 1, atEnd),
+      pageNavButton("末页", pages - 1, atEnd)
     );
-    more.type = "button";
-    more.addEventListener("click", () => loadMoreJobs(false));
-    const all = el("button", "ghost small", `全部显示（${jobTotalCount} 个）`);
-    all.type = "button";
-    all.addEventListener("click", () => loadMoreJobs(true));
-    footer.append(more, all);
   }
   footer.classList.remove("hidden");
 }
@@ -2291,14 +2314,20 @@ async function refreshJobs() {
     const params = new URLSearchParams({
       status: jobStatusFilter,
       q: jobSearchQuery.trim(),
-      limit: String(jobLoadedLimit),
-      offset: "0",
+      limit: String(JOB_PAGE_SIZE),
+      offset: String(jobPageIndex * JOB_PAGE_SIZE),
     });
     const page = await apiFetch(`/api/jobs/page?${params.toString()}`);
     if (requestKey !== currentJobQueryKey()) return;
     const jobs = Array.isArray(page.jobs) ? page.jobs : [];
     jobCounts = page.counts || jobCounts;
     jobTotalCount = Number(page.total) || 0;
+    if (jobPageIndex >= jobPageCount()) {
+      // The queue shrank past the current page (e.g. jobs were cleared).
+      jobPageIndex = Math.max(0, jobPageCount() - 1);
+      jobRefreshPending = true;
+      return;
+    }
     lastJobsSnapshot = jobs;
     const activeJobKey = (page.active_ids || [])
       .map((id) => String(id))
@@ -3101,18 +3130,9 @@ async function startApp() {
   await initPreferences();
   await Promise.all([loadInbox(), refreshJobs()]);
 
-  // Large pages return several MB per poll; slow the polling down as the
-  // loaded window grows so the backend does not spend most of its time
-  // serializing the whole queue. The default 200-job page stays real-time.
-  const pollJobs = () => {
-    const interval =
-      jobLoadedLimit <= JOB_PAGE_SIZE ? 800 : jobLoadedLimit <= 1000 ? 2000 : 4000;
-    setTimeout(async () => {
-      if (!document.hidden && !nasLocked) await refreshJobs();
-      pollJobs();
-    }, interval);
-  };
-  pollJobs();
+  setInterval(() => {
+    if (!document.hidden && !nasLocked) refreshJobs();
+  }, 800);
   setInterval(updateTimers, 1000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && !nasLocked) refreshJobs();

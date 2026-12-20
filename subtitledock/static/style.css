@@ -781,6 +781,16 @@ button.small { padding: 5px 9px; font-size: 12px; }
   margin-top: 12px;
 }
 
+.job-page-select {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 5px 8px;
+  background: #fff;
+  color: var(--text);
+  font-size: 13px;
+  max-width: 130px;
+}
+
 .job {
   border: 1px solid var(--border);
   border-radius: 12px;
