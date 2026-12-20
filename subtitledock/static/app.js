@@ -141,6 +141,8 @@ let jobSearchTimer = null;
 let jobRefreshPending = false;
 let jobStatusFilter = "all";
 let jobSearchQuery = "";
+let queuePaused = false;
+let pauseBusy = false;
 let inboxLoading = false;
 let inboxReloadPending = false;
 let inboxGeneration = 0;
@@ -2471,6 +2473,45 @@ async function stopAllJobs(button) {
   }
 }
 
+function applyPauseState(paused) {
+  queuePaused = Boolean(paused);
+  const btn = $("#pauseBtn");
+  if (!btn) return;
+  if (queuePaused) {
+    btn.textContent = "恢复队列";
+    btn.classList.add("paused-on");
+    btn.title = "任务处理已暂停：正在运行的任务已挂起，点击恢复继续";
+  } else {
+    btn.textContent = "暂停队列";
+    btn.classList.remove("paused-on");
+    btn.title = "暂停任务处理：正在运行的任务会在当前阶段挂起，可随时恢复";
+  }
+}
+
+async function togglePause(button) {
+  if (pauseBusy) return;
+  pauseBusy = true;
+  button.disabled = true;
+  const target = queuePaused ? "resume" : "pause";
+  const oldText = button.textContent;
+  button.textContent = target === "pause" ? "暂停中…" : "恢复中…";
+  try {
+    const data = await apiFetch(`/api/${target}`, { method: "POST" });
+    applyPauseState(data && data.paused);
+    showToast(
+      queuePaused ? "已暂停任务处理，运行中的任务将挂起" : "已恢复任务处理",
+      "success"
+    );
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    pauseBusy = false;
+    button.disabled = false;
+    applyPauseState(queuePaused);
+    await refreshJobs();
+  }
+}
+
 async function retryJob(job, button) {
   const originalText = button.textContent;
   button.disabled = true;
@@ -3281,6 +3322,9 @@ function drawSysChart() {
 }
 
 function renderSysMonitor(data) {
+  if (!pauseBusy && data && typeof data.paused === "boolean") {
+    applyPauseState(data.paused);
+  }
   const cpuPercent = sysMonitorNumber(data && data.cpu ? data.cpu.percent : null);
   updateSysRow("#sysCpuFill", "#sysCpuValue", cpuPercent, "--%");
   const cpuValue = $("#sysCpuValue");
@@ -3424,6 +3468,7 @@ async function init() {
   $("#inboxRefresh").addEventListener("click", loadInbox);
   $("#batchBtn").addEventListener("click", (event) => submitBatch(event.currentTarget));
   $("#stopAllBtn").addEventListener("click", (event) => stopAllJobs(event.currentTarget));
+  $("#pauseBtn").addEventListener("click", (event) => togglePause(event.currentTarget));
   $("#retryFailedBtn").addEventListener("click", (event) => retryFailedJobs(event.currentTarget));
   $("#clearFailedBtn").addEventListener("click", (event) => clearFailedJobs(event.currentTarget));
   $("#clearCanceledBtn").addEventListener("click", (event) => clearCanceledJobs(event.currentTarget));

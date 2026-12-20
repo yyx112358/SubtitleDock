@@ -604,6 +604,19 @@ button.danger {
   background: #fff5f5;
 }
 
+button.warning {
+  color: #9a6700;
+  border-color: #f0d9a8;
+  background: #fffaf0;
+}
+
+button.warning.paused-on {
+  color: #fff;
+  border-color: #b7791f;
+  background: #b7791f;
+  font-weight: 600;
+}
+
 button.small { padding: 5px 9px; font-size: 12px; }
 
 .hint {

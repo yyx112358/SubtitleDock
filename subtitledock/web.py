@@ -292,6 +292,8 @@ def create_app(
             "/api/jobs/clear-failed",
             "/api/jobs/clear-canceled",
             "/api/jobs/clear-skipped",
+            "/api/pause",
+            "/api/resume",
         }:
             return True
         if path.startswith("/api/jobs/") and (
@@ -606,7 +608,9 @@ def create_app(
     @app.get("/api/system")
     def system_status() -> dict:
         """Lightweight CPU/GPU readings for the bottom-right status widget."""
-        return system_monitor.sample()
+        data = system_monitor.sample()
+        data["paused"] = manager.is_paused
+        return data
 
     @app.get("/api/health")
     def health() -> dict:
@@ -1013,6 +1017,16 @@ def create_app(
     @app.post("/api/jobs/clear-skipped")
     def clear_skipped_jobs() -> dict:
         return {"deleted": manager.clear_skipped()}
+
+    @app.post("/api/pause")
+    def pause_jobs() -> dict:
+        changed = manager.pause()
+        return {"paused": manager.is_paused, "changed": changed}
+
+    @app.post("/api/resume")
+    def resume_jobs() -> dict:
+        changed = manager.resume()
+        return {"paused": manager.is_paused, "changed": changed}
 
     @app.get("/api/jobs/{job_id}", response_model=JobOut)
     def get_job(job_id: str) -> JobOut:

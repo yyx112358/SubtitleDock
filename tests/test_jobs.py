@@ -1549,3 +1549,114 @@ def test_remux_replace_updates_job_path_to_new_mp4(settings, tmp_path):
         assert reason == "done"
     finally:
         manager.shutdown()
+
+
+def test_pause_freezes_running_job_and_holds_queued_jobs(settings, tmp_path):
+    settings.ensure_dirs()
+    settings.max_concurrent_jobs = 1
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        started.set()
+        # Loop on the real check_cancel checkpoint: while paused this blocks
+        # until resume(), exercising the freeze behaviour end to end.
+        while not release.is_set():
+            check_cancel()
+            time.sleep(0.01)
+        finished.set()
+        raise PipelineError("done")
+
+    manager = JobManager(settings, runner=runner)
+    manager.start()
+    try:
+        first_input = tmp_path / "first.mp4"
+        first_input.write_bytes(b"x")
+        second_input = tmp_path / "second.mp4"
+        second_input.write_bytes(b"y")
+
+        running = manager.submit(JobParams(), first_input, "first.mp4")
+        assert started.wait(3.0)
+
+        # Pause with the first job in flight; submit a second job that must not
+        # start while the queue is paused.
+        assert manager.pause() is True
+        assert manager.is_paused is True
+        queued = manager.submit(JobParams(), second_input, "second.mp4")
+        time.sleep(0.3)
+        assert manager.store.get(running.id).status == JobStatus.RUNNING
+        assert manager.store.get(queued.id).status == JobStatus.QUEUED
+        assert not finished.is_set()
+
+        # Resume: the frozen job unblocks at its checkpoint and finishes; the
+        # queued job is then dispatched by the freed worker.
+        assert manager.resume() is True
+        assert manager.is_paused is False
+        release.set()
+        assert finished.wait(3.0)
+        _wait_for(
+            lambda: (
+                job
+                if (job := manager.store.get(running.id)) and job.status == JobStatus.FAILED
+                else None
+            )
+        )
+        assert started.wait(3.0)
+    finally:
+        release.set()
+        manager.resume()
+        manager.shutdown()
+
+
+def test_pause_is_idempotent_and_resume_releases_checkpoint(settings, tmp_path):
+    settings.ensure_dirs()
+    manager = JobManager(settings, runner=lambda *a, **k: None)
+    manager.start()
+    try:
+        assert manager.is_paused is False
+        assert manager.pause() is True
+        assert manager.pause() is False
+        assert manager.is_paused is True
+        assert manager.resume() is True
+        assert manager.resume() is False
+        assert manager.is_paused is False
+    finally:
+        manager.shutdown()
+
+
+def test_cancel_interrupts_paused_job(settings, tmp_path):
+    settings.ensure_dirs()
+    settings.max_concurrent_jobs = 1
+    started = threading.Event()
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        started.set()
+        while True:
+            check_cancel()
+            time.sleep(0.01)
+
+    manager = JobManager(settings, runner=runner)
+    manager.start()
+    try:
+        source = tmp_path / "video.mp4"
+        source.write_bytes(b"x")
+        record = manager.submit(JobParams(), source, "video.mp4")
+        assert started.wait(3.0)
+        assert manager.pause() is True
+        time.sleep(0.1)
+        # Cancelling while paused must interrupt the blocked checkpoint rather
+        # than waiting for resume(). RUNNING jobs are canceled asynchronously
+        # via the event, so wait for the worker to observe it.
+        assert manager.cancel(record.id) is not None
+        _wait_for(
+            lambda: (
+                job
+                if (job := manager.store.get(record.id))
+                and job.status == JobStatus.CANCELED
+                else None
+            )
+        )
+    finally:
+        manager.resume()
+        manager.shutdown()

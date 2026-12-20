@@ -2000,3 +2000,30 @@ def test_jobs_page_paginates_filters_searches_and_counts(settings):
     assert [job["id"] for job in literal["jobs"]] == ["done-special"]
 
     assert client.get("/api/jobs/page?status=bogus").status_code == 400
+
+
+def test_pause_resume_endpoints(settings):
+    settings.ensure_dirs()
+    with _client(settings) as client:
+        # Not paused on a fresh manager; /api/system exposes the state.
+        assert client.get("/api/system").json()["paused"] is False
+
+        first = client.post("/api/pause")
+        assert first.status_code == 200
+        assert first.json() == {"paused": True, "changed": True}
+        assert client.get("/api/system").json()["paused"] is True
+
+        # Pausing again is idempotent.
+        again = client.post("/api/pause").json()
+        assert again == {"paused": True, "changed": False}
+
+        resume = client.post("/api/resume")
+        assert resume.status_code == 200
+        assert resume.json() == {"paused": False, "changed": True}
+        assert client.get("/api/system").json()["paused"] is False
+
+        # Resuming again is idempotent.
+        assert client.post("/api/resume").json() == {
+            "paused": False,
+            "changed": False,
+        }

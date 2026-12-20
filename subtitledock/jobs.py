@@ -895,6 +895,11 @@ class JobManager:
         self._state_lock = threading.RLock()
         self._stop = threading.Event()
         self._nas_ready = threading.Event()
+        # Set while workers are allowed to run; cleared while the queue is
+        # globally paused. check_cancel() blocks on this gate so an in-flight
+        # job freezes at its next stage checkpoint instead of being canceled.
+        self._run_gate = threading.Event()
+        self._run_gate.set()
         self._threads: list[threading.Thread] = []
         self._started = False
         # Set by the web app to NasMounter.inbox_path so jobs recorded under an
@@ -904,10 +909,38 @@ class JobManager:
         self._recovery_lock = threading.Lock()
 
     # -- lifecycle ----------------------------------------------------------
+    def pause(self) -> bool:
+        """Globally pause queue dispatch and freeze in-flight jobs.
+
+        Returns True when the state changed (callers use this to toast only on
+        a real transition). The pause gate is cleared so workers stop claiming
+        new jobs and running jobs block at their next check_cancel() checkpoint.
+        """
+        with self._state_lock:
+            if not self._run_gate.is_set():
+                return False
+            self._run_gate.clear()
+            logger.info("Job processing paused by request")
+            return True
+
+    def resume(self) -> bool:
+        """Resume a previously paused queue. Returns True on a real transition."""
+        with self._state_lock:
+            if self._run_gate.is_set():
+                return False
+            self._run_gate.set()
+            logger.info("Job processing resumed by request")
+            return True
+
+    @property
+    def is_paused(self) -> bool:
+        return not self._run_gate.is_set()
+
     def start(self) -> None:
         with self._state_lock:
             if self._started:
                 return
+            self._run_gate.set()
             self.store.initialize()
             migrated_vad = self.store.migrate_legacy_vad_defaults()
             if migrated_vad:
@@ -947,6 +980,9 @@ class JobManager:
     def shutdown(self) -> None:
         with self._state_lock:
             self._stop.set()
+            # Release any worker blocked on the pause gate so it can observe
+            # _stop and exit instead of waiting out the join timeout.
+            self._run_gate.set()
             self._started = False
             threads = list(self._threads)
             self._threads = []
@@ -1802,6 +1838,11 @@ class JobManager:
         while not self._stop.is_set():
             if not self._nas_ready.wait(timeout=0.25):
                 continue
+            # While paused, do not claim new jobs. In-flight jobs freeze at
+            # their own check_cancel() checkpoints; idle workers simply wait
+            # here until resume() opens the gate again.
+            if not self._run_gate.wait(timeout=0.25):
+                continue
             if not self._recovery_done.is_set():
                 # Runs once just after the NAS share is unlocked: repair failed
                 # jobs left over from an older inbox mount layout, then allow
@@ -1952,7 +1993,33 @@ class JobManager:
                 fields["detected_language"] = details["detected_language"]
             self.store.update(job_id, **fields)
 
+        def wait_while_paused() -> None:
+            """Block at a checkpoint while the queue is globally paused.
+
+            Time spent frozen is accounted as waiting (not processing) so the
+            ETA and per-stage elapsed stats stay meaningful after a resume.
+            Cancel/restart/shutdown requests interrupt the wait immediately.
+            """
+            nonlocal waited_ms, stage_waited_ms
+            if self._run_gate.is_set():
+                return
+            pause_started = time.monotonic()
+            while not self._run_gate.wait(timeout=0.2):
+                if event.is_set():
+                    raise JobCancelled()
+                if job_id in self._restart_flags:
+                    raise JobRestart()
+                if self._stop.is_set():
+                    raise JobCancelled()
+            frozen_ms = int((time.monotonic() - pause_started) * 1000)
+            if frozen_ms > 0:
+                waited_ms += frozen_ms
+                stage_waited_ms += frozen_ms
+
         def check_cancel() -> None:
+            if event.is_set():
+                raise JobCancelled()
+            wait_while_paused()
             if event.is_set():
                 raise JobCancelled()
 
@@ -1989,6 +2056,11 @@ class JobManager:
                 wait_started_at = record.wait_started_at
 
                 def check_cancel() -> None:
+                    if event.is_set():
+                        raise JobCancelled()
+                    if job_id in self._restart_flags:
+                        raise JobRestart()
+                    wait_while_paused()
                     if event.is_set():
                         raise JobCancelled()
                     if job_id in self._restart_flags:
