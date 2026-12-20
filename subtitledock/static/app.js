@@ -326,7 +326,7 @@ function updateTimers() {
 function formatEta(seconds) {
   const value = Number(seconds);
   if (!Number.isFinite(value) || value <= 0) return "";
-  if (value < 60) return "不足 1 分钟";
+  if (value < 60) return `${Math.max(1, Math.round(value))} 秒`;
   if (value < 3600) return `${Math.max(1, Math.round(value / 60))} 分钟`;
   const hours = Math.floor(value / 3600);
   const minutes = Math.round((value % 3600) / 60);
@@ -471,7 +471,7 @@ function updateJobProgressDetail(card, job, now) {
 
   if (job.waiting_for) {
     const waitLabel = STAGE_LABELS[job.waiting_for] || job.waiting_for;
-    add(`等待其他任务完成「${waitLabel}」（暂停计时，轮到后自动继续）`, "waiting");
+    add(`等待其他任务完成「${waitLabel}」（轮到后自动继续）`, "waiting");
     return;
   }
 
@@ -511,10 +511,7 @@ function updateJobProgressDetail(card, job, now) {
     const remaining = Math.max(0, metric.total - metric.value);
     const eta = remaining / rate;
     if (remaining > 0 && eta > 0 && eta < 86400 * 3) {
-      add(
-        eta < 60 ? "预计本阶段不足 1 分钟" : `预计本阶段还需约 ${formatEta(eta)}`,
-        "eta"
-      );
+      add(`预计本阶段还需约 ${formatEta(eta)}`, "eta");
     }
     if (job.stage === "transcribing") {
       const speed = rate;
@@ -1821,7 +1818,7 @@ function renderJob(job, queueRank) {
     const elapsedLabel = el(
       "span",
       "metric-label",
-      isRunning ? (job.waiting_for ? "已用时间（暂停计时）" : "已用时间") : "处理时间"
+      isRunning ? "已用时间" : "处理时间"
     );
     elapsedLabel.dataset.role = "elapsed-label";
     elapsed.append(
@@ -1839,7 +1836,7 @@ function renderJob(job, queueRank) {
     const stageLabel = el(
       "span",
       "metric-label",
-      job.waiting_for ? "当前阶段用时（暂停计时）" : "当前阶段用时"
+      "当前阶段用时"
     );
     stageLabel.dataset.role = "stage-label";
     stageElapsed.append(
@@ -2004,11 +2001,7 @@ function syncJobTimers(card, job, now) {
   }
   const elapsedLabel = card.querySelector('[data-role="elapsed-label"]');
   if (elapsedLabel) {
-    elapsedLabel.textContent = !isRunning
-      ? "处理时间"
-      : job.waiting_for
-        ? "已用时间（暂停计时）"
-        : "已用时间";
+    elapsedLabel.textContent = !isRunning ? "处理时间" : "已用时间";
   }
   const stage = card.querySelector('[data-role="stage-timer"]');
   if (stage && isRunning && job.stage_started_at) {
@@ -2023,9 +2016,7 @@ function syncJobTimers(card, job, now) {
   }
   const stageLabel = card.querySelector('[data-role="stage-label"]');
   if (stageLabel) {
-    stageLabel.textContent = job.waiting_for
-      ? "当前阶段用时（暂停计时）"
-      : "当前阶段用时";
+    stageLabel.textContent = "当前阶段用时";
   }
 }
 
