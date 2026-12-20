@@ -34,6 +34,9 @@ def settings(tmp_path: Path) -> Settings:
         # Never inherit NAS_UNC from the project .env during tests: a configured
         # NAS gates job workers until the login page mounts it.
         nas_unc="",
+        # Keep source caching deterministic regardless of the local .env;
+        # tests for the caching path opt in explicitly.
+        cache_source_local=False,
     )
 
 

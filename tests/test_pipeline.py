@@ -1142,6 +1142,7 @@ def test_pipeline_replace_reads_local_source_copy_for_extract_and_mux(
 ):
     _install_fake_asr(monkeypatch)
     settings.preview_translation = False
+    settings.cache_source_local = True
     nas_dir = tmp_path / "nas-local-copy"
     nas_dir.mkdir()
     video = nas_dir / "localcopy.mp4"
@@ -1177,6 +1178,49 @@ def test_pipeline_replace_reads_local_source_copy_for_extract_and_mux(
     assert local_copy.is_file()
     assert seen["extract"] == local_copy
     assert seen["mux"] == local_copy
+
+
+@requires_ffmpeg
+def test_pipeline_replace_reads_original_when_source_cache_disabled(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    _install_fake_asr(monkeypatch)
+    settings.preview_translation = False
+    assert settings.cache_source_local is False
+    nas_dir = tmp_path / "nas-direct-read"
+    nas_dir.mkdir()
+    video = nas_dir / "direct.mp4"
+    shutil.copyfile(sample_video, video)
+    work_dir = tmp_path / "work-direct-read"
+
+    seen: dict[str, object] = {}
+    real_extract = pipeline.extract_audio
+    real_mux = pipeline.mux_embedded_local
+
+    def spy_extract(source, *args, **kwargs):
+        seen["extract"] = source
+        return real_extract(source, *args, **kwargs)
+
+    def spy_mux(source, *args, **kwargs):
+        seen["mux"] = source
+        return real_mux(source, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "extract_audio", spy_extract)
+    monkeypatch.setattr(pipeline, "mux_embedded_local", spy_mux)
+
+    result = pipeline.run_pipeline(
+        video,
+        JobParams(target_lang="en", source_lang="en", output_mode="replace", mux=True),
+        settings,
+        work_dir,
+        tmp_path / "out-direct-read",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    assert result.output_mode_actual == "replace"
+    assert not (work_dir / "source.mp4").exists()
+    assert seen["extract"] == video
+    assert seen["mux"] == video
 
 
 @requires_ffmpeg

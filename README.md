@@ -212,7 +212,7 @@ docker compose run --rm --no-deps app python -m subtitledock.cli download-models
 
 可靠性流程：
 
-1. **FFmpeg 只在本地临时目录运行**：从 `/inbox` 读取原视频（开启 `CACHE_SOURCE_LOCAL` 时先缓存一份本地副本，提取音频和封装都读本地副本，只从共享读取一次），输出写入本地 `data/work/<任务ID>/`，不在 NAS 上跑封装，避免随机 IO 和额外磨损；
+1. **FFmpeg 只在本地临时目录运行**：从 `/inbox` 读取原视频（默认直读；慢速共享环境可设 `CACHE_SOURCE_LOCAL=true` 先把原视频缓存到本地副本，提取音频和封装复读本地副本），输出写入本地 `data/work/<任务ID>/`，不在 NAS 上跑封装，避免随机 IO 和额外磨损；
 2. **只做流复制**，不重编码，保留原画质、音轨、已有字幕轨、附件和章节；仅新增原文/译文/双语三条字幕轨（未翻译时一条原文轨）；
 3. **本地 ffprobe 校验**：视频流/音轨数量未减少、时长基本一致、新增字幕轨存在、文件非空；
 4. **检查 NAS 剩余空间**：需要约等于新文件大小的空间；不足则回退外挂 SRT；
@@ -307,7 +307,7 @@ Linux 可直接调用 API 或使用 `docker compose exec` 运行 CLI。
 | `EXTRACT_CONCURRENCY` | `2` | 提取音频并发数（含源视频本地缓存复制） |
 | `TRANSLATE_CONCURRENCY` | `3` | LLM 翻译并发任务数 |
 | `MUX_CONCURRENCY` | `2` | 本地字幕封装并发数；NAS 暂存写入/校验不占用该名额 |
-| `CACHE_SOURCE_LOCAL` | `true` | 封装类任务先把原视频缓存到本地任务目录，提取与封装复用本地副本，减少一次 NAS 读取（空间不足自动回退） |
+| `CACHE_SOURCE_LOCAL` | `false` | 仅在共享盘明显慢于本地盘时开启：封装类任务先把原视频缓存到本地任务目录，提取与封装复用本地副本，减少 NAS 读取（代价是多一次整文件复制、约 2 倍源文件空闲磁盘；空间不足或失败自动回退共享直读） |
 | `REPLACE_VERIFY_SHA256` | `true` | 替换前回读暂存文件校验 SHA-256，保证写入 NAS 的字节与本地成品一致；请保持 `true`（`false` 仅用于极端故障排查，不建议省略校验） |
 | `REPLACE_REMUX_TO_MP4` | `true` | 替换模式下把 AVI/TS/WMV/FLV/WebM 等不支持的容器转封装为同目录 MP4 并内嵌字幕（优先流复制，必要时重编码）；`false` 恢复为回退外挂 SRT |
 | `MAX_UPLOAD_MB` | `4096` | 浏览器上传大小上限 |

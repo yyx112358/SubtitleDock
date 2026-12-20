@@ -38,8 +38,11 @@ class Settings(BaseSettings):
     mux_concurrency: int = Field(default=2, ge=1, le=8)
     # Copy the source video to the local work directory before audio extraction
     # so both extraction and the local subtitle mux read the local copy instead
-    # of reading the same file from a slow network share twice.
-    cache_source_local: bool = True
+    # of reading the same file from a slow network share twice. Off by default:
+    # with native WSL2 Docker / fast LAN the extra copy costs more than it saves;
+    # enable it when the inbox share is much slower than local disk (e.g. Docker
+    # Desktop user-mode networking or a slow remote mount).
+    cache_source_local: bool = False
     # Read back the staged replacement file and compare SHA-256 before the
     # atomic swap. Very safe, but on a slow share it is another full read;
     # disabling still checks byte size and ffprobe stream layout.

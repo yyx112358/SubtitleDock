@@ -52,7 +52,7 @@ run_pipeline：
 
 ### 替换原视频协议
 
-1. 开启 `CACHE_SOURCE_LOCAL` 时，先在提取阶段把源视频复制到本地 `work/<job>/source.<ext>`（空间不足自动回退）；音频提取与后续本地封装都读该本地副本，避免从 NAS 重复读取。在本地 `work/<job>/` 由 FFmpeg 进行流复制封装（`-progress pipe:1`，按 `out_time_us/时长` 回传 92→95 进度）：`-map 0` 保留原视频全部流与章节，追加原文/译文/双语字幕轨；若输入已有属于同一目标语言的 `SubtitleDock` 旧轨（译文/双语轨及原文轨）则先排除，避免重复叠轨。若 `subtitledock-embed.*` 已存在且通过 ffprobe 校验（发布阶段中断重启），直接复用跳过重新封装。
+1. 默认直接从输入路径读取源视频；仅当开启 `CACHE_SOURCE_LOCAL=true`（慢速共享环境）时，先在提取阶段把源视频复制到本地 `work/<job>/source.<ext>`（空间不足自动回退），音频提取与后续本地封装复用该本地副本以避开 NAS 重复读取。在本地 `work/<job>/` 由 FFmpeg 进行流复制封装（`-progress pipe:1`，按 `out_time_us/时长` 回传 92→95 进度）：`-map 0` 保留原视频全部流与章节，追加原文/译文/双语字幕轨；若输入已有属于同一目标语言的 `SubtitleDock` 旧轨（译文/双语轨及原文轨）则先排除，避免重复叠轨。若 `subtitledock-embed.*` 已存在且通过 ffprobe 校验（发布阶段中断重启），直接复用跳过重新封装。
 2. 本地 `ffprobe` 校验视频流/音轨数量、时长容差、新增字幕轨数量（95→96）。此步仍在封装门内。
 3. 检查原视频所在文件系统剩余空间（新文件大小 + 32MB 余量）。
 4. 释放封装门后，将本地文件按 4MB 块顺序复制到原视频同目录的隐藏暂存文件 `.<原名>.subtitledock-tmp-<job>-<rand>`，`fsync`；`REPLACE_VERIFY_SHA256=true` 时同时计算源 SHA-256。

@@ -1243,7 +1243,7 @@ def test_config_defaults_allow_non_asr_stage_parallelism():
     assert fields["extract_concurrency"].default == 2
     assert fields["translate_concurrency"].default == 3
     assert fields["mux_concurrency"].default == 2
-    assert fields["cache_source_local"].default is True
+    assert fields["cache_source_local"].default is False
     assert fields["replace_verify_sha256"].default is True
     assert fields["replace_remux_to_mp4"].default is True
 
