@@ -498,6 +498,86 @@ class JobStore:
                 ).fetchall()
         return [self._row_to_record(row) for row in rows]
 
+    def summary_rows(
+        self, status: str | None = None, query: str = ""
+    ) -> list[tuple[int, str, str, float]]:
+        """Lightweight rows used to order and paginate job listings."""
+        clauses: list[str] = []
+        params: list[object] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        query = query.strip()
+        if query:
+            escaped = (
+                query.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            pattern = f"%{escaped}%"
+            clauses.append(
+                "(input_name LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pattern, pattern])
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    "SELECT rowid AS row_id, id, status, progress FROM jobs"
+                    f"{where} ORDER BY rowid DESC",
+                    params,
+                ).fetchall()
+        return [
+            (
+                int(row["row_id"]),
+                row["id"],
+                row["status"],
+                float(row["progress"] or 0.0),
+            )
+            for row in rows
+        ]
+
+    def status_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {"all": 0, **{item.value: 0 for item in JobStatus}}
+        with self._lock:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    "SELECT status, COUNT(*) AS count FROM jobs GROUP BY status"
+                ).fetchall()
+        for row in rows:
+            count = int(row["count"])
+            counts["all"] += count
+            status = str(row["status"])
+            if status in counts:
+                counts[status] += count
+        return counts
+
+    def active_ids(self) -> list[str]:
+        with self._lock:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    "SELECT id FROM jobs WHERE status IN (?, ?) ORDER BY rowid ASC",
+                    (JobStatus.RUNNING.value, JobStatus.QUEUED.value),
+                ).fetchall()
+        return [row["id"] for row in rows]
+
+    def get_many(self, job_ids: list[str]) -> list[JobRecord]:
+        if not job_ids:
+            return []
+        records: dict[str, JobRecord] = {}
+        with self._lock:
+            with closing(self._connect()) as conn:
+                for start in range(0, len(job_ids), 500):
+                    chunk = job_ids[start : start + 500]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT * FROM jobs WHERE id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    for row in rows:
+                        records[row["id"]] = self._row_to_record(row)
+        return [records[job_id] for job_id in job_ids if job_id in records]
+
     def get_ui_preferences(self, client_id: str) -> dict:
         """Return per-browser default form preferences stored for backup."""
         with self._lock:

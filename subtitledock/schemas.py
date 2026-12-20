@@ -219,6 +219,15 @@ class JobOut(BaseModel):
     finished_at: str | None = None
 
 
+class JobPageOut(BaseModel):
+    jobs: list[JobOut]
+    total: int
+    offset: int
+    limit: int
+    counts: dict[str, int]
+    active_ids: list[str] = Field(default_factory=list)
+
+
 class RetryOut(BaseModel):
     job: JobOut
     transcript_reused: bool = False

@@ -37,6 +37,7 @@ from .schemas import (
     InboxDuration,
     InboxFile,
     JobOut,
+    JobPageOut,
     RetryFailedOut,
     RetryOut,
     JobParams,
@@ -917,6 +918,61 @@ def create_app(
                 if len(records) >= limit:
                     break
         return [job_out(record) for record in records]
+
+    @app.get("/api/jobs/page", response_model=JobPageOut)
+    def list_jobs_page(
+        limit: int = Query(default=200, ge=1, le=5000),
+        offset: int = Query(default=0, ge=0),
+        status: str = Query(default="all"),
+        q: str = Query(default=""),
+    ) -> JobPageOut:
+        """Paginated job list with global status counts and search.
+
+        Ordering matches ``/api/jobs``: running jobs by progress, then queued
+        jobs by queue position, then finished jobs newest first. The heavy
+        stage of loading full records is limited to the requested page while
+        ordering only needs lightweight summary rows.
+        """
+        if status in {"", "all"}:
+            status_filter: str | None = None
+        elif status in {item.value for item in JobStatus}:
+            status_filter = status
+        else:
+            raise HTTPException(status_code=400, detail="无效的任务状态")
+        summaries = manager.store.summary_rows(status_filter, q)
+        positions = manager.queue_positions()
+
+        def sort_key(item: tuple[int, tuple[int, str, str, float]]) -> tuple[int, float, int]:
+            index, (_, job_id, job_status, progress) = item
+            if job_status == JobStatus.RUNNING.value:
+                return (0, -progress, index)
+            if job_status == JobStatus.QUEUED.value:
+                return (1, float(positions.get(job_id, 10**9)), index)
+            return (2, 0.0, index)
+
+        ordered = sorted(enumerate(summaries), key=sort_key)
+        page_ids = [row[1] for _, row in ordered[offset : offset + limit]]
+        records = manager.store.get_many(page_ids)
+        jobs = [
+            to_job_out(
+                record,
+                queue_position=(
+                    positions.get(record.id)
+                    if record.status == JobStatus.QUEUED
+                    else None
+                ),
+                video_url=job_video_url(record),
+            )
+            for record in records
+        ]
+        return JobPageOut(
+            jobs=jobs,
+            total=len(summaries),
+            offset=offset,
+            limit=limit,
+            counts=manager.store.status_counts(),
+            active_ids=manager.store.active_ids(),
+        )
 
     @app.post("/api/jobs/cancel-all")
     def cancel_all_jobs() -> dict:

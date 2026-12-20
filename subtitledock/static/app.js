@@ -132,7 +132,13 @@ let lastJobsSnapshot = [];
 let lastActiveJobKey = "";
 const JOB_FILTER_STORAGE_KEY = "subtitledock.jobFilter.v1";
 const JOB_STATUS_FILTERS = ["all", "running", "queued", "done", "failed", "canceled", "skipped"];
-const JOB_LIST_LIMIT = 200;
+const JOB_PAGE_SIZE = 200;
+let jobLoadedLimit = JOB_PAGE_SIZE;
+let jobTotalCount = 0;
+let jobCounts = { all: 0, running: 0, queued: 0, done: 0, failed: 0, canceled: 0, skipped: 0 };
+let jobFooterKey = "";
+let jobSearchTimer = null;
+let jobRefreshPending = false;
 let jobStatusFilter = "all";
 let jobSearchQuery = "";
 let inboxLoading = false;
@@ -1330,16 +1336,6 @@ function orderJobsForDisplay(jobs) {
     .map((item) => item.job);
 }
 
-function filterJobs(jobs) {
-  const query = jobSearchQuery.trim().toLowerCase();
-  return (jobs || []).filter((job) => {
-    if (jobStatusFilter !== "all" && job.status !== jobStatusFilter) return false;
-    if (!query) return true;
-    const haystack = `${job.input_name || ""}\n${job.id || ""}`.toLowerCase();
-    return haystack.includes(query);
-  });
-}
-
 function jobListSignature(jobs) {
   return `${jobStatusFilter}\n${jobSearchQuery.trim().toLowerCase()}\n${jobs
     .map((job) => jobStructureKey(job))
@@ -1367,13 +1363,52 @@ function persistJobStatusFilter() {
   }
 }
 
-function renderJobsFromSnapshot() {
-  const jobs = lastJobsSnapshot;
-  const visible = filterJobs(jobs);
-  renderJobs(jobs);
-  lastJobsSignature = jobListSignature(visible);
-  updateJobsHeader(jobs);
-  updateTimers();
+function currentJobQueryKey() {
+  return `${jobStatusFilter}\n${jobSearchQuery.trim()}\n${jobLoadedLimit}`;
+}
+
+function resetJobListWindow() {
+  jobLoadedLimit = JOB_PAGE_SIZE;
+  lastJobsSignature = "";
+  refreshJobs();
+}
+
+function loadMoreJobs(showAll) {
+  if (!jobTotalCount) return;
+  const next = showAll
+    ? jobTotalCount
+    : Math.min(jobTotalCount, jobLoadedLimit + JOB_PAGE_SIZE);
+  if (next <= jobLoadedLimit) return;
+  jobLoadedLimit = next;
+  refreshJobs();
+}
+
+function renderJobListFooter(shown) {
+  const footer = $("#jobListFooter");
+  if (!footer) return;
+  const key = `${shown}|${jobTotalCount}|${jobCounts.all}|${jobStatusFilter}|${jobSearchQuery.trim()}`;
+  if (key === jobFooterKey) return;
+  jobFooterKey = key;
+  footer.replaceChildren();
+  if (!jobCounts.all || shown === 0) {
+    footer.classList.add("hidden");
+    return;
+  }
+  footer.append(el("span", "muted", `已显示 ${shown} / ${jobTotalCount} 个`));
+  if (shown < jobTotalCount) {
+    const more = el(
+      "button",
+      "ghost small",
+      `加载更多（${Math.min(JOB_PAGE_SIZE, jobTotalCount - shown)} 个）`
+    );
+    more.type = "button";
+    more.addEventListener("click", () => loadMoreJobs(false));
+    const all = el("button", "ghost small", `全部显示（${jobTotalCount} 个）`);
+    all.type = "button";
+    all.addEventListener("click", () => loadMoreJobs(true));
+    footer.append(more, all);
+  }
+  footer.classList.remove("hidden");
 }
 
 function setJobStatusFilter(filter) {
@@ -1381,7 +1416,7 @@ function setJobStatusFilter(filter) {
   jobStatusFilter = filter;
   persistJobStatusFilter();
   syncJobFilterChips();
-  renderJobsFromSnapshot();
+  resetJobListWindow();
 }
 
 function clearJobFilters() {
@@ -1392,7 +1427,7 @@ function clearJobFilters() {
   updateJobSearchClear();
   syncJobFilterChips();
   persistJobStatusFilter();
-  renderJobsFromSnapshot();
+  resetJobListWindow();
 }
 
 function initJobFilters() {
@@ -1414,43 +1449,52 @@ function initJobFilters() {
     input.addEventListener("input", () => {
       jobSearchQuery = input.value || "";
       updateJobSearchClear();
-      renderJobsFromSnapshot();
+      if (jobSearchTimer) clearTimeout(jobSearchTimer);
+      jobSearchTimer = setTimeout(() => {
+        jobSearchTimer = null;
+        resetJobListWindow();
+      }, 220);
     });
   }
   $("#jobSearchClear")?.addEventListener("click", () => {
     if (!input) return;
+    if (jobSearchTimer) {
+      clearTimeout(jobSearchTimer);
+      jobSearchTimer = null;
+    }
     jobSearchQuery = "";
     input.value = "";
     updateJobSearchClear();
-    renderJobsFromSnapshot();
+    resetJobListWindow();
     input.focus();
   });
   syncJobFilterChips();
   updateJobSearchClear();
 }
 
-function renderJobs(allJobs) {
+function renderJobs(jobs) {
   const list = $("#jobList");
   list.replaceChildren();
-  if (!allJobs || allJobs.length === 0) {
-    list.append(el("div", "empty-state", "还没有任务。"));
-    return;
-  }
-  const jobs = filterJobs(allJobs);
-  if (jobs.length === 0) {
-    const empty = el("div", "empty-state");
-    empty.append(el("div", "", "没有符合筛选条件的任务。"));
-    const reset = el("button", "ghost small", "清除筛选");
-    reset.type = "button";
-    reset.addEventListener("click", clearJobFilters);
-    empty.append(reset);
-    list.append(empty);
+  if (!jobs || jobs.length === 0) {
+    if (!jobCounts.all) {
+      list.append(el("div", "empty-state", "还没有任务。"));
+    } else {
+      const empty = el("div", "empty-state");
+      empty.append(el("div", "", "没有符合筛选条件的任务。"));
+      const reset = el("button", "ghost small", "清除筛选");
+      reset.type = "button";
+      reset.addEventListener("click", clearJobFilters);
+      empty.append(reset);
+      list.append(empty);
+    }
+    renderJobListFooter(0);
     return;
   }
   for (const job of orderJobsForDisplay(jobs)) {
     const rank = job.status === "queued" ? job.queue_position || null : null;
     list.append(renderJob(job, rank));
   }
+  renderJobListFooter(jobs.length);
 }
 
 function livePlaceholders(job) {
@@ -2205,11 +2249,10 @@ function pruneLyricHistory(jobs) {
   }
 }
 
-function updateJobsHeader(jobs) {
+function updateJobsHeader() {
   const counts = { queued: 0, running: 0, done: 0, failed: 0, canceled: 0, skipped: 0 };
-  for (const job of jobs) {
-    if (job.status in counts) counts[job.status] += 1;
-  }
+  for (const key of Object.keys(counts)) counts[key] = Number(jobCounts[key]) || 0;
+  const total = Number(jobCounts.all) || 0;
   const parts = [];
   if (counts.running) parts.push(`运行 ${counts.running}`);
   if (counts.queued) parts.push(`排队 ${counts.queued}`);
@@ -2218,8 +2261,8 @@ function updateJobsHeader(jobs) {
   if (counts.canceled) parts.push(`已取消 ${counts.canceled}`);
   if (counts.skipped) parts.push(`已跳过 ${counts.skipped}`);
   const summary = $("#jobsSummary");
-  if (summary) summary.textContent = parts.length ? `共 ${jobs.length} 个 · ${parts.join(" · ")}` : "暂无任务";
-  const filterCounts = { all: jobs.length, ...counts };
+  if (summary) summary.textContent = total ? `共 ${total} 个 · ${parts.join(" · ")}` : "暂无任务";
+  const filterCounts = { all: total, ...counts };
   document.querySelectorAll("#jobFilterChips [data-filter]").forEach((button) => {
     const count = button.querySelector(".filter-count");
     if (count) count.textContent = String(filterCounts[button.dataset.filter] || 0);
@@ -2237,14 +2280,28 @@ function updateJobsHeader(jobs) {
 }
 
 async function refreshJobs() {
-  if (nasLocked || refreshingJobs) return;
+  if (nasLocked) return;
+  if (refreshingJobs) {
+    jobRefreshPending = true;
+    return;
+  }
   refreshingJobs = true;
+  const requestKey = currentJobQueryKey();
   try {
-    const jobs = await apiFetch(`/api/jobs?limit=${JOB_LIST_LIMIT}`);
+    const params = new URLSearchParams({
+      status: jobStatusFilter,
+      q: jobSearchQuery.trim(),
+      limit: String(jobLoadedLimit),
+      offset: "0",
+    });
+    const page = await apiFetch(`/api/jobs/page?${params.toString()}`);
+    if (requestKey !== currentJobQueryKey()) return;
+    const jobs = Array.isArray(page.jobs) ? page.jobs : [];
+    jobCounts = page.counts || jobCounts;
+    jobTotalCount = Number(page.total) || 0;
     lastJobsSnapshot = jobs;
-    const activeJobKey = jobs
-      .filter((job) => job.status === "queued" || job.status === "running")
-      .map((job) => job.id)
+    const activeJobKey = (page.active_ids || [])
+      .map((id) => String(id))
       .sort()
       .join(",");
     if (activeJobKey !== lastActiveJobKey) {
@@ -2256,15 +2313,15 @@ async function refreshJobs() {
     for (const job of jobs) updateProgressRate(job);
     pruneProgressRates(jobs);
     pruneLyricHistory(jobs);
-    const visibleJobs = filterJobs(jobs);
-    const signature = jobListSignature(visibleJobs);
+    const signature = jobListSignature(jobs);
     if (signature !== lastJobsSignature) {
       renderJobs(jobs);
       lastJobsSignature = signature;
     } else {
       for (const job of jobs) updateLiveJob(job);
+      renderJobListFooter(jobs.length);
     }
-    updateJobsHeader(jobs);
+    updateJobsHeader();
     updateTimers();
     $("#jobsUpdated").textContent = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
   } catch (err) {
@@ -2273,6 +2330,10 @@ async function refreshJobs() {
     }
   } finally {
     refreshingJobs = false;
+    if (jobRefreshPending) {
+      jobRefreshPending = false;
+      refreshJobs();
+    }
   }
 }
 
@@ -2354,16 +2415,15 @@ async function deleteJob(job, button) {
 }
 
 async function stopAllJobs(button) {
-  const active = lastJobsSnapshot.filter(
-    (job) => job.status === "queued" || job.status === "running"
-  );
-  if (active.length === 0) {
+  const activeCount =
+    (Number(jobCounts.queued) || 0) + (Number(jobCounts.running) || 0);
+  if (activeCount === 0) {
     showToast("当前没有排队或运行中的任务");
     return;
   }
   const confirmed = await askConfirm({
     title: "停止全部任务",
-    message: `将停止 ${active.length} 个排队中和运行中的任务。\n正在处理的任务会立即中止并标记为已取消；已保存的语音转录和翻译检查点会保留，之后可在任务卡片点“重新开始”继续。`,
+    message: `将停止 ${activeCount} 个排队中和运行中的任务。\n正在处理的任务会立即中止并标记为已取消；已保存的语音转录和翻译检查点会保留，之后可在任务卡片点“重新开始”继续。`,
     confirmText: "全部停止",
     danger: true,
   });
@@ -2407,14 +2467,14 @@ async function retryJob(job, button) {
 }
 
 async function retryFailedJobs(button) {
-  const failed = lastJobsSnapshot.filter((job) => job.status === "failed");
-  if (failed.length === 0) {
+  const failedCount = Number(jobCounts.failed) || 0;
+  if (failedCount === 0) {
     showToast("当前没有失败的任务");
     return;
   }
   const confirmed = await askConfirm({
     title: "重试全部失败任务",
-    message: `将把 ${failed.length} 个失败任务重新加入队列。
+    message: `将把 ${failedCount} 个失败任务重新加入队列。
 已完成的语音识别转录与翻译检查点会优先复用，只有找不到有效缓存的任务才会重新识别；源视频已不存在的任务会被跳过。`,
     confirmText: "全部重试",
   });
@@ -2437,14 +2497,14 @@ async function retryFailedJobs(button) {
 }
 
 async function clearFailedJobs(button) {
-  const failed = lastJobsSnapshot.filter((job) => job.status === "failed");
-  if (failed.length === 0) {
+  const failedCount = Number(jobCounts.failed) || 0;
+  if (failedCount === 0) {
     showToast("当前没有失败的任务");
     return;
   }
   const confirmed = await askConfirm({
     title: "清空失败任务",
-    message: `将清空全部 ${failed.length} 个失败任务。\n失败记录及其临时输出会被删除；如需重试请重新提交。`,
+    message: `将清空全部 ${failedCount} 个失败任务。\n失败记录及其临时输出会被删除；如需重试请重新提交。`,
     confirmText: "清空失败",
     danger: true,
   });
@@ -2464,14 +2524,14 @@ async function clearFailedJobs(button) {
 }
 
 async function clearCanceledJobs(button) {
-  const canceled = lastJobsSnapshot.filter((job) => job.status === "canceled");
-  if (canceled.length === 0) {
+  const canceledCount = Number(jobCounts.canceled) || 0;
+  if (canceledCount === 0) {
     showToast("当前没有已取消的任务");
     return;
   }
   const confirmed = await askConfirm({
     title: "清空已取消任务",
-    message: `将清空全部 ${canceled.length} 个已取消任务。\n已取消记录及其临时输出会被删除，可重新提交需要的视频。`,
+    message: `将清空全部 ${canceledCount} 个已取消任务。\n已取消记录及其临时输出会被删除，可重新提交需要的视频。`,
     confirmText: "清空已取消",
     danger: true,
   });
@@ -2491,14 +2551,14 @@ async function clearCanceledJobs(button) {
 }
 
 async function clearSkippedJobs(button) {
-  const skipped = lastJobsSnapshot.filter((job) => job.status === "skipped");
-  if (skipped.length === 0) {
+  const skippedCount = Number(jobCounts.skipped) || 0;
+  if (skippedCount === 0) {
     showToast("当前没有已跳过的任务");
     return;
   }
   const confirmed = await askConfirm({
     title: "清空已跳过任务",
-    message: `将清空全部 ${skipped.length} 个已跳过任务。\n已跳过记录及其临时输出会被删除，列表中对应视频的“已跳过”标记也会移除。`,
+    message: `将清空全部 ${skippedCount} 个已跳过任务。\n已跳过记录及其临时输出会被删除，列表中对应视频的“已跳过”标记也会移除。`,
     confirmText: "清空已跳过",
     danger: true,
   });
@@ -3041,9 +3101,18 @@ async function startApp() {
   await initPreferences();
   await Promise.all([loadInbox(), refreshJobs()]);
 
-  setInterval(() => {
-    if (!document.hidden && !nasLocked) refreshJobs();
-  }, 800);
+  // Large pages return several MB per poll; slow the polling down as the
+  // loaded window grows so the backend does not spend most of its time
+  // serializing the whole queue. The default 200-job page stays real-time.
+  const pollJobs = () => {
+    const interval =
+      jobLoadedLimit <= JOB_PAGE_SIZE ? 800 : jobLoadedLimit <= 1000 ? 2000 : 4000;
+    setTimeout(async () => {
+      if (!document.hidden && !nasLocked) await refreshJobs();
+      pollJobs();
+    }, interval);
+  };
+  pollJobs();
   setInterval(updateTimers, 1000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && !nasLocked) refreshJobs();

@@ -8,8 +8,8 @@ from fastapi.testclient import TestClient
 
 from conftest import requires_ffmpeg
 
-from subtitledock.jobs import JobManager
-from subtitledock.schemas import JobParams, Stage
+from subtitledock.jobs import JobManager, JobRecord, utc_now_iso
+from subtitledock.schemas import JobParams, JobStatus, Stage
 from subtitledock.types import Artifact, PipelineResult
 from subtitledock.web import create_app
 
@@ -1923,3 +1923,80 @@ def test_uploaded_remuxed_video_is_kept_in_outputs(settings):
         assert download.status_code == 200
         assert download.content == b"remuxed-upload-video"
         assert not list(settings.uploads_dir.rglob("*"))
+
+
+def test_jobs_page_paginates_filters_searches_and_counts(settings):
+    settings.ensure_dirs()
+    manager = JobManager(settings, runner=_runner)
+    manager.store.initialize()
+    now = utc_now_iso()
+
+    def add(job_id: str, status: JobStatus, stage: Stage, name: str, progress: float = 0.0):
+        manager.store.create(
+            JobRecord(
+                id=job_id,
+                status=status,
+                stage=stage,
+                progress=progress,
+                input_name=name,
+                input_path=f"/tmp/{job_id}.mp4",
+                params=JobParams(),
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    for number in range(1, 6):
+        add(
+            f"done-{number}",
+            JobStatus.DONE,
+            Stage.DONE,
+            f"Action {number}.mp4",
+            100.0,
+        )
+    add("done-special", JobStatus.DONE, Stage.DONE, "100%_match.mp4", 100.0)
+    add("run-low", JobStatus.RUNNING, Stage.MUXING, "run-low.mp4", 20.0)
+    add("run-high", JobStatus.RUNNING, Stage.MUXING, "run-high.mp4", 80.0)
+    add("q1", JobStatus.QUEUED, Stage.QUEUED, "queued-one.mp4")
+    add("q2", JobStatus.QUEUED, Stage.QUEUED, "queued-two.mp4")
+    manager._queue.put("q1")
+    manager._queue.put("q2")
+    add("failed-1", JobStatus.FAILED, Stage.FAILED, "failed-one.mp4")
+    add("canceled-1", JobStatus.CANCELED, Stage.CANCELED, "canceled-one.mp4")
+
+    app = create_app(settings=settings, manager=manager)
+    client = TestClient(app)
+
+    first = client.get("/api/jobs/page?limit=3").json()
+    assert first["total"] == 12
+    assert first["counts"] == {
+        "all": 12,
+        "running": 2,
+        "queued": 2,
+        "done": 6,
+        "failed": 1,
+        "canceled": 1,
+        "skipped": 0,
+    }
+    assert [job["id"] for job in first["jobs"]] == ["run-high", "run-low", "q1"]
+    assert [job["queue_position"] for job in first["jobs"]] == [None, None, 1]
+    assert set(first["active_ids"]) == {"run-high", "run-low", "q1", "q2"}
+
+    second = client.get("/api/jobs/page?limit=3&offset=3").json()
+    assert [job["id"] for job in second["jobs"]] == ["q2", "canceled-1", "failed-1"]
+    assert second["jobs"][0]["queue_position"] == 2
+
+    done = client.get("/api/jobs/page?status=done&limit=2").json()
+    assert done["total"] == 6
+    assert done["counts"]["all"] == 12
+    assert [job["id"] for job in done["jobs"]] == ["done-special", "done-5"]
+
+    searched = client.get("/api/jobs/page?q=ACTION&limit=2").json()
+    assert searched["total"] == 5
+    assert [job["id"] for job in searched["jobs"]] == ["done-5", "done-4"]
+
+    literal = client.get("/api/jobs/page?q=100%25_").json()
+    assert literal["total"] == 1
+    assert [job["id"] for job in literal["jobs"]] == ["done-special"]
+
+    assert client.get("/api/jobs/page?status=bogus").status_code == 400

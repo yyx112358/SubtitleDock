@@ -383,6 +383,7 @@ node --check subtitledock/static/app.js
 | `POST` | `/api/jobs/batch` | 批量提交（`skip_processed` 默认 `true`；已有目标字幕的视频记为 `reason="existing"`，`confirm_existing: true` 强制处理；返回 `jobs` + `skipped`） |
 | `POST` | `/api/jobs/upload` | 浏览器上传视频（适合小文件；支持 `confirm_existing` 表单字段） |
 | `GET` | `/api/jobs?limit=N` | 任务列表（运行中按进度从高到低置顶 → 排队中按队列顺序 → 终态最新在前；含 `queue_position`、`video_url`） |
+| `GET` | `/api/jobs/page?status=&q=&limit=&offset=` | 分页任务列表，返回 `jobs` / `total` / `counts` / `active_ids`；状态筛选与文件名/ID 搜索在服务端执行，前端“加载更多 / 全部显示”使用此接口 |
 | `GET` | `/api/jobs/{id}` | 单个任务详情 |
 | `GET` | `/api/jobs/{id}/video` | 内联流式打开任务视频（优先视频产物，否则源视频；支持 Range；无可用视频返回 404） |
 | `PATCH` | `/api/jobs/{id}` | 修改单个任务选项（运行中会重启受影响阶段，终态任务重新入队） |
