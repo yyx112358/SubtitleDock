@@ -23,7 +23,7 @@
   1. `sidecar`：只把 SRT 写到原视频同目录（不复制视频）；
   2. `mp4`：在任务输出目录生成带软字幕的新 MP4；
   3. `replace`：**内嵌字幕并原子替换原视频**；AVI/TS 等不支持的容器先自动转封装为同目录 MP4（优先流复制，必要时重编码）再内嵌替换；转封装/校验失败时回退为外挂 SRT，原视频不受影响。
-- **可靠的替换原文件**：本地封装（优先读取本地源副本）→ ffprobe 校验 → 顺序复制到同目录隐藏暂存 → 大小 +（默认）SHA-256 + 流信息校验 → 原子重命名；替换前检查剩余空间，失败/取消会清理暂存。慢速 NAS 可设 `REPLACE_VERIFY_SHA256=false` 跳过 SHA-256 回读（仍校验大小与流信息）。
+- **可靠的替换原文件**：本地封装（优先读取本地源副本）→ ffprobe 校验 → 顺序复制到同目录隐藏暂存 → 大小 +（默认）SHA-256 + 流信息校验 → 原子重命名；替换前检查剩余空间，失败/取消会清理暂存。替换后默认回读暂存文件做 SHA-256 校验（`REPLACE_VERIFY_SHA256=true`），请保持开启；慢速共享应排查/修复容器到 NAS 的带宽问题，而不是跳过校验。
 - **NAS 登录页挂载 + 文件夹选择**：通过 SMB/CIFS 在容器内挂载共享根目录；登录后在收件箱卡片可逐级浏览并选择要处理的 NAS 文件夹（选择结果保存在本地 `data/nas_state.json`，只含路径），密码默认只在内存中用于当次挂载，不写入数据库、`.env`、Docker 配置、日志或宿主机文件。登录页可选勾选“加密记住密码”：凭据经认证加密保存到数据卷并在下次启动自动后台挂载（可用 `.env` 的 `NAS_CRED_KEY` 提供独立密钥，或使用数据卷内自动生成的密钥）。
 - **批量与去重**：递归扫描文件夹提交视频；默认跳过已成功处理且文件/参数未变化的视频，可强制重跑。
 - **持久化队列与续跑**：SQLite 保存任务、进度、Token 与输出；容器重启后自动重新入队并从 ASR/翻译检查点继续。
@@ -58,7 +58,7 @@ JobManager Worker（默认 4 个线程）
 
 ## 环境要求
 
-- **Docker**：Docker Desktop（Windows 使用 WSL2 后端）或 Docker Engine + Compose。
+- **Docker**：**Windows 请优先在 WSL2 发行版内安装原生 Docker Engine + Compose**（如 Ubuntu 内安装 `docker.io` + `docker-compose-v2` 与 `nvidia-container-toolkit`，步骤见 [docs/WSL_DEPLOY.md](docs/WSL_DEPLOY.md)）；Linux/macOS 使用 Docker Engine + Compose。不建议用 Docker Desktop 跑 NAS 大文件任务：实测其实例访问 NAS 仅 15–20 MB/s（Docker Desktop 用户态网络转发瓶颈），WSL2 内原生 Docker Engine 约 99 MB/s；详细记录见 [docs/WSL_DEPLOY.md](docs/WSL_DEPLOY.md#问题记录docker-desktop-导致容器访问-nas-仅-1520-mbs)。
 - **GPU（推荐）**：NVIDIA GPU，显存 8GB 起（`large-v3` / `int8_float16`）；需要宿主机 NVIDIA 驱动支持 CUDA 12。
   - 无 GPU 时设置 `ASR_DEVICE=cpu`、`ASR_COMPUTE_TYPE=int8`，可使用较小模型（如 `small`/`medium`）但速度较慢。
 - **模型**：首次使用会自动下载 Whisper 权重到 `models/`（`large-v3` 约 3GB）。
@@ -125,7 +125,7 @@ scripts\download-model.cmd        :: 预下载默认 Whisper 模型
 | `local` | 始终使用本机 `INBOX_HOST_PATH`，不需要密码 |
 | `nas` | 始终要求 NAS 登录并挂载 `NAS_UNC` |
 
-⚠️ Docker Desktop 的 WSL2 容器不能直接读取 Windows 映射的网络盘（如 `Z:`），会看到空目录；NAS 需要在容器内用 SMB 直接挂载。
+⚠️ 容器不能直接读取 Windows 映射的网络盘（如 `Z:`），会看到空目录；NAS 需要在容器内用 SMB 直接挂载。Windows 上推荐按 [docs/WSL_DEPLOY.md](docs/WSL_DEPLOY.md) 在 WSL2 发行版内运行原生 Docker Engine，避免 Docker Desktop 的网络转发瓶颈。
 
 Windows 启动时可临时覆盖：
 
@@ -307,11 +307,11 @@ Linux 可直接调用 API 或使用 `docker compose exec` 运行 CLI。
 | `TRANSLATE_CONCURRENCY` | `3` | LLM 翻译并发任务数 |
 | `MUX_CONCURRENCY` | `2` | 本地字幕封装并发数；NAS 暂存写入/校验不占用该名额 |
 | `CACHE_SOURCE_LOCAL` | `true` | 封装类任务先把原视频缓存到本地任务目录，提取与封装复用本地副本，减少一次 NAS 读取（空间不足自动回退） |
-| `REPLACE_VERIFY_SHA256` | `true` | 替换前回读暂存文件校验 SHA-256；`false` 跳过整文件回读，仍校验大小与 ffprobe 流信息 |
+| `REPLACE_VERIFY_SHA256` | `true` | 替换前回读暂存文件校验 SHA-256，保证写入 NAS 的字节与本地成品一致；请保持 `true`（`false` 仅用于极端故障排查，不建议省略校验） |
 | `REPLACE_REMUX_TO_MP4` | `true` | 替换模式下把 AVI/TS/WMV/FLV/WebM 等不支持的容器转封装为同目录 MP4 并内嵌字幕（优先流复制，必要时重编码）；`false` 恢复为回退外挂 SRT |
 | `MAX_UPLOAD_MB` | `4096` | 浏览器上传大小上限 |
 
-> 慢速 NAS 上，单个任务在替换模式的封装阶段会依次经历：本地 ffmpeg 流复制封装 → 本地 ffprobe 校验 → 写 NAS 隐藏暂存 →（可选）回读 SHA-256 → ffprobe 校验 → 原子替换。若日志/进度长时间停在“正在写入 NAS 暂存并校验”，可在 `.env` 设 `REPLACE_VERIFY_SHA256=false` 跳过最慢的回读哈希（仍校验大小和流信息），或适当调高/调低 `EXTRACT_CONCURRENCY`、`MUX_CONCURRENCY` 以匹配 NAS 带宽。
+> 慢速 NAS 上，单个任务在替换模式的封装阶段会依次经历：本地 ffmpeg 流复制封装 → 本地 ffprobe 校验 → 写 NAS 隐藏暂存 → 回读 SHA-256 校验 → ffprobe 校验 → 原子替换。校验耗时与容器/共享网络带宽直接相关：请优先检查并修复容器网络吞吐（容器内读 NAS 应与宿主机接近），并保持 `REPLACE_VERIFY_SHA256=true`，不要通过关闭校验来掩盖网络瓶颈。
 
 高级 ASR 阈值等其余选项见 `.env.example` 与网页“高级识别参数”折叠面板。
 
