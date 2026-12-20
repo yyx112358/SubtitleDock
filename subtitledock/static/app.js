@@ -535,7 +535,10 @@ function updateJobProgressDetail(card, job, now) {
 
   if (job.stage === "transcribing") {
     const vadOn = job.params.vad_filter ?? (health ? health.asr_vad_filter : false);
-    if (!vadOn) add("完整识别模式（VAD 关）", "calm");
+    add(
+      vadOn ? "快速模式（VAD 开 + 批量识别）" : "标准模式（完整音频顺序识别）",
+      "calm"
+    );
   }
 }
 
@@ -946,6 +949,10 @@ async function loadHealth() {
   renderHealth();
   initModelSelect(health.asr_model || "large-v3");
   $("#vadFilter").checked = Boolean(health.asr_vad_filter);
+  const batchLabel = `批量识别（${Number(health.asr_batch_size) > 1 ? `${health.asr_batch_size} 段并行` : "顺序"}）`;
+  document.querySelectorAll(".fast-mode-batch").forEach((node) => {
+    node.textContent = batchLabel;
+  });
   const previewToggle = $("#previewTranslation");
   if (previewToggle && health.preview_translation !== undefined) {
     previewToggle.checked = Boolean(health.preview_translation);
@@ -1880,7 +1887,11 @@ function renderJob(job, queueRank) {
   }
   meta.append(el("span", "pill", `输出 ${outputLabel}`));
   const vadOn = job.params.vad_filter ?? (health ? health.asr_vad_filter : false);
-  meta.append(el("span", "pill", `VAD ${vadOn ? "开" : "关"}`));
+  const modePill = el("span", "pill", vadOn ? "快速模式" : "标准模式");
+  modePill.title = vadOn
+    ? "快速模式：VAD 跳过明显静音 + 批量推理"
+    : "标准模式：完整音频顺序识别（VAD 关）";
+  meta.append(modePill);
   if (job.params.asr && hasAsrOverrides(job.params.asr)) {
     const pill = el("span", "pill", "高级参数已调整");
     pill.title = JSON.stringify(job.params.asr, null, 2);

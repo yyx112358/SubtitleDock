@@ -293,6 +293,7 @@ def test_config_defaults_enable_conservative_vad():
 
     fields = Settings.model_fields
     assert fields["asr_vad_filter"].default is True
+    assert fields["asr_batch_size"].default == 4
     assert fields["asr_vad_threshold"].default == 0.25
     assert fields["asr_vad_min_silence_ms"].default == 2000
     assert fields["asr_vad_speech_pad_ms"].default == 800
@@ -328,3 +329,130 @@ def test_conservative_vad_defaults_are_forwarded(settings, monkeypatch):
         "min_silence_duration_ms": 2000,
         "speech_pad_ms": 800,
     }
+
+
+def test_fast_mode_uses_batched_pipeline_with_configured_batch_size(settings, monkeypatch):
+    from types import SimpleNamespace
+
+    class BatchModel(FakeModel):
+        feature_extractor = object()
+        model = object()
+
+    model = BatchModel()
+    calls: list[tuple[int, dict]] = []
+
+    class FakePipeline:
+        def transcribe(self, audio, batch_size=8, **options):
+            calls.append((batch_size, dict(options)))
+            info = SimpleNamespace(
+                duration=2.0,
+                language=options.get("language") or "en",
+                language_probability=0.5,
+            )
+            return iter([FakeSegment()]), info
+
+    settings = settings.model_copy(
+        update={"asr_vad_filter": True, "asr_batch_size": 4}
+    )
+    monkeypatch.setattr(asr, "_get_model", lambda settings_arg, model_name: model)
+    monkeypatch.setattr(asr, "_load_wav_16k_mono", lambda path: object())
+    monkeypatch.setattr(asr, "_get_batched_pipeline", lambda model_arg: FakePipeline())
+
+    transcript = asr.transcribe_audio(
+        settings,
+        "large-v3",
+        "unused.wav",
+        "ja",
+        2.0,
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+
+    assert len(calls) == 1
+    assert calls[0][0] == 4
+    assert calls[0][1]["vad_filter"] is True
+    assert calls[0][1]["word_timestamps"] is True
+    assert calls[0][1]["vad_parameters"] == {
+        "threshold": 0.25,
+        "min_silence_duration_ms": 2000,
+        "speech_pad_ms": 800,
+    }
+    assert model.transcribe_options == []
+    assert transcript.segments[0].text == "こんにちは"
+
+
+def test_standard_mode_does_not_use_batched_pipeline(settings, monkeypatch):
+    class BatchModel(FakeModel):
+        feature_extractor = object()
+        model = object()
+
+    model = BatchModel()
+    settings = settings.model_copy(
+        update={"asr_vad_filter": False, "asr_batch_size": 4}
+    )
+    monkeypatch.setattr(asr, "_get_model", lambda settings_arg, model_name: model)
+    monkeypatch.setattr(asr, "_load_wav_16k_mono", lambda path: object())
+
+    def fail_if_batched(model_arg):
+        raise AssertionError("batched pipeline must not be used in standard mode")
+
+    monkeypatch.setattr(asr, "_get_batched_pipeline", fail_if_batched)
+
+    transcript = asr.transcribe_audio(
+        settings,
+        "large-v3",
+        "unused.wav",
+        "ja",
+        2.0,
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+
+    assert model.transcribe_options[0]["vad_filter"] is False
+    assert model.transcribe_options[0]["word_timestamps"] is True
+    assert transcript.segments[0].text == "こんにちは"
+
+
+def test_batched_asr_falls_back_to_sequential_before_segments(settings, monkeypatch, caplog):
+    from types import SimpleNamespace
+
+    class BatchModel(FakeModel):
+        feature_extractor = object()
+        model = object()
+
+    model = BatchModel()
+    settings = settings.model_copy(
+        update={"asr_vad_filter": True, "asr_batch_size": 4}
+    )
+
+    class FailingSegments:
+        def __iter__(self):
+            raise RuntimeError("CUDA out of memory")
+
+    class FailingPipeline:
+        def transcribe(self, audio, batch_size=8, **options):
+            info = SimpleNamespace(
+                duration=2.0,
+                language=options.get("language") or "en",
+                language_probability=0.5,
+            )
+            return FailingSegments(), info
+
+    monkeypatch.setattr(asr, "_get_model", lambda settings_arg, model_name: model)
+    monkeypatch.setattr(asr, "_load_wav_16k_mono", lambda path: object())
+    monkeypatch.setattr(asr, "_get_batched_pipeline", lambda model_arg: FailingPipeline())
+
+    with caplog.at_level("WARNING"):
+        transcript = asr.transcribe_audio(
+            settings,
+            "large-v3",
+            "unused.wav",
+            "ja",
+            2.0,
+            lambda *args, **kwargs: None,
+            lambda: None,
+        )
+
+    assert "falling back to sequential decoding" in caplog.text
+    assert model.transcribe_options[0]["vad_filter"] is True
+    assert transcript.segments[0].text == "こんにちは"

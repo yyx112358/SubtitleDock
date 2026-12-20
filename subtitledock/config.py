@@ -81,6 +81,10 @@ class Settings(BaseSettings):
     asr_device: str = "auto"
     asr_compute_type: str = "auto"
     asr_beam_size: int = Field(default=5, ge=1, le=10)
+    # Fast mode batching: when VAD/fast mode is enabled, decode up to this many
+    # <=30s speech chunks in parallel on the GPU (BatchedInferencePipeline).
+    # 1 keeps sequential decoding (still with VAD if enabled).
+    asr_batch_size: int = Field(default=4, ge=1, le=16)
     # Silero VAD is enabled by default with a conservative preset: only
     # clearly silent or music-only spans are skipped, while quiet speech and
     # lead-in dialogue are kept. It speeds up long recordings and reduces

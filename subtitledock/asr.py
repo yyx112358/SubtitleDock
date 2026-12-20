@@ -24,10 +24,32 @@ logger = logging.getLogger(__name__)
 
 _model_lock = threading.RLock()
 _model_cache: dict[tuple[str, str, str, str], object] = {}
+_pipeline_cache: dict[int, tuple[object, object]] = {}
 # Only one Whisper inference may run at a time. Multiple job workers can still
 # extract audio, call the translation API and mux finished videos in parallel;
 # keeping ASR serialized avoids competing for the same 8 GB of GPU memory.
 _inference_slot = threading.BoundedSemaphore(1)
+
+
+def _supports_batched_inference(model: object) -> bool:
+    """True for real faster-whisper models (test doubles use the plain path)."""
+    return hasattr(model, "feature_extractor") and hasattr(model, "model")
+
+
+def _get_batched_pipeline(model: object):
+    """Return a cached BatchedInferencePipeline wrapping ``model``."""
+    key = id(model)
+    with _model_lock:
+        cached = _pipeline_cache.get(key)
+        if cached is not None and cached[0] is model:
+            return cached[1]
+        try:
+            from faster_whisper import BatchedInferencePipeline
+        except Exception as exc:  # noqa: BLE001
+            raise PipelineError(f"无法导入 faster-whisper 批量推理：{exc}") from exc
+        pipeline = BatchedInferencePipeline(model=model)
+        _pipeline_cache[key] = (model, pipeline)
+        return pipeline
 
 
 def resolve_asr_device(settings: Settings) -> tuple[str, str, int]:
@@ -321,10 +343,35 @@ def _transcribe_audio_locked(
         audio_input = sliced
         audio_offset = actual_offset
 
+    fast_batch_size = (
+        settings.asr_batch_size
+        if settings.asr_vad_filter
+        and settings.asr_batch_size > 1
+        and _supports_batched_inference(model)
+        else 1
+    )
+
+    def _open_transcript(batch_size: int):
+        if batch_size > 1:
+            pipeline = _get_batched_pipeline(model)
+            return pipeline.transcribe(audio_input, batch_size=batch_size, **options)
+        return model.transcribe(audio_input, **options)
+
     try:
-        segment_iter, info = model.transcribe(audio_input, **options)
+        segment_iter, info = _open_transcript(fast_batch_size)
     except Exception as exc:  # noqa: BLE001
-        raise PipelineError(f"启动语音识别失败：{exc}") from exc
+        if fast_batch_size > 1:
+            logger.warning(
+                "Batched ASR failed to start (batch_size=%d): %s; falling back to sequential decoding",
+                fast_batch_size,
+                exc,
+            )
+            try:
+                segment_iter, info = _open_transcript(1)
+            except Exception as fallback_exc:  # noqa: BLE001
+                raise PipelineError(f"启动语音识别失败：{fallback_exc}") from fallback_exc
+        else:
+            raise PipelineError(f"启动语音识别失败：{exc}") from exc
 
     total_duration = float(duration or 0.0) or float(
         getattr(info, "duration", 0.0) or 0.0
@@ -379,50 +426,78 @@ def _transcribe_audio_locked(
             detected_language=resolved_language,
         )
 
+    active_batch_size = fast_batch_size
+    appended = 0
+    if active_batch_size > 1:
+        logger.info(
+            "ASR fast mode: batched inference batch_size=%d model=%s",
+            active_batch_size,
+            model_name,
+        )
     try:
-        for segment in segment_iter:
-            cancel_check()
-            text = (segment.text or "").strip()
-            if not text:
-                continue
-            start = float(segment.start) + audio_offset
-            end = float(segment.end) + audio_offset
-            if transcript.segments and end <= transcript.segments[-1].end + 0.05:
-                continue
-            words: list[Word] = []
-            for word in segment.words or []:
-                if word is None or not word.word:
-                    continue
-                words.append(
-                    Word(
-                        start=float(word.start) + audio_offset,
-                        end=float(word.end) + audio_offset,
-                        word=str(word.word),
+        while True:
+            try:
+                for segment in segment_iter:
+                    cancel_check()
+                    text = (segment.text or "").strip()
+                    if not text:
+                        continue
+                    start = float(segment.start) + audio_offset
+                    end = float(segment.end) + audio_offset
+                    if transcript.segments and end <= transcript.segments[-1].end + 0.05:
+                        continue
+                    words: list[Word] = []
+                    for word in segment.words or []:
+                        if word is None or not word.word:
+                            continue
+                        words.append(
+                            Word(
+                                start=float(word.start) + audio_offset,
+                                end=float(word.end) + audio_offset,
+                                word=str(word.word),
+                            )
+                        )
+                    new_segment = Segment(start=start, end=end, text=text, words=words)
+                    transcript.segments.append(new_segment)
+                    appended += 1
+                    if checkpoint_fh is not None:
+                        _write_checkpoint_line(
+                            checkpoint_fh,
+                            {"type": "segment", **asdict(new_segment)},
+                        )
+                    fraction = (
+                        max(0.0, min(1.0, end / total_duration))
+                        if total_duration > 0
+                        else 0.0
                     )
-                )
-            new_segment = Segment(start=start, end=end, text=text, words=words)
-            transcript.segments.append(new_segment)
-            if checkpoint_fh is not None:
-                _write_checkpoint_line(
-                    checkpoint_fh,
-                    {"type": "segment", **asdict(new_segment)},
-                )
-            fraction = (
-                max(0.0, min(1.0, end / total_duration))
-                if total_duration > 0
-                else 0.0
-            )
-            progress_cb(
-                fraction,
-                latest_text=text,
-                latest_start=start,
-                latest_end=end,
-                detected_language=resolved_language,
-            )
+                    progress_cb(
+                        fraction,
+                        latest_text=text,
+                        latest_start=start,
+                        latest_end=end,
+                        detected_language=resolved_language,
+                    )
+                break
+            except JobCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if active_batch_size > 1 and appended == 0:
+                    logger.warning(
+                        "Batched ASR failed before yielding segments (batch_size=%d): %s; "
+                        "falling back to sequential decoding",
+                        active_batch_size,
+                        exc,
+                    )
+                    active_batch_size = 1
+                    cancel_check()
+                    try:
+                        segment_iter, info = _open_transcript(1)
+                    except Exception as fallback_exc:  # noqa: BLE001
+                        raise PipelineError(f"启动语音识别失败：{fallback_exc}") from fallback_exc
+                    continue
+                raise PipelineError(f"语音识别失败：{exc}") from exc
     except JobCancelled:
         raise
-    except Exception as exc:  # noqa: BLE001
-        raise PipelineError(f"语音识别失败：{exc}") from exc
     finally:
         if checkpoint_fh is not None:
             checkpoint_fh.close()

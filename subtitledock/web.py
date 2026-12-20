@@ -627,6 +627,7 @@ def create_app(
             "asr_compute_type": asr["compute_type"],
             "cuda_device_count": asr["cuda_device_count"],
             "asr_vad_filter": settings.asr_vad_filter,
+            "asr_batch_size": settings.asr_batch_size,
             "asr_language_detection_vad": settings.asr_language_detection_vad,
             "asr_options": {
                 "no_speech_threshold": settings.asr_no_speech_threshold,

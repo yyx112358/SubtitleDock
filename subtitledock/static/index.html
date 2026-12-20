@@ -71,8 +71,9 @@
           <label class="vad-toggle">
             <input type="checkbox" id="vadFilter">
             <span>
-              <strong>跳过静音段（VAD，保守预设）</strong>：默认只跳过明显静音，尽量保留轻声与开头对白，识别更快并减少静音段重复幻觉。
-              若背景音乐下的轻声仍被漏掉，请取消勾选后重试（改为完整识别）。
+              <strong>快速模式（VAD + 批量识别）</strong>：开启后先用 VAD 跳过明显静音（保守预设，尽量保留轻声与开头对白），并启用
+              <span class="fast-mode-batch">批量识别</span>提速（识别文本可能与标准模式有少量差异）。
+              若背景音乐下的轻声被漏掉，或更看重逐字准确性，可关闭改为完整音频、顺序识别。
             </span>
           </label>
           <p class="hint">
@@ -157,7 +158,7 @@
 
               <section class="tune-group">
                 <h4>VAD 语音检测</h4>
-                <p class="tune-group-hint">仅在使用 Silero VAD 时生效（任务勾选“跳过静音段”或启用自动语种检测的 VAD）。默认保守预设：阈值 0.25、最短静音 2000ms、语音前后缓冲 800ms，宁可多留、避免误删。</p>
+                <p class="tune-group-hint">任务开启“快速模式”（或启用自动语种检测的 VAD）时生效。默认保守预设：阈值 0.25、最短静音 2000ms、语音前后缓冲 800ms，宁可多留、避免误删。</p>
                 <div class="tune-grid">
                   <label class="tune-field">
                     <span class="tune-head">
@@ -431,7 +432,7 @@
         </div>
         <label class="vad-toggle">
           <input type="checkbox" id="editVadFilter">
-          <span><strong>跳过静音段（VAD，保守预设）</strong>：默认只跳过明显静音、尽量保留轻声对白；取消勾选改为完整识别。</span>
+          <span><strong>快速模式（VAD + 批量识别）</strong>：开启后用 VAD 跳过明显静音并启用 <span class="fast-mode-batch">批量识别</span>提速；关闭改为完整音频、顺序识别（时间更准但更慢）。</span>
         </label>
         <label class="vad-toggle">
           <input type="checkbox" id="editPreviewTranslation">
