@@ -144,6 +144,8 @@ let jobSearchQuery = "";
 let queuePaused = false;
 let queuePausedAt = null;
 let pauseBusy = false;
+let bwActive = true;
+let bwLastLimit = 400;
 let excludeFolders = [];
 let inboxLoading = false;
 let inboxReloadPending = false;
@@ -2546,34 +2548,83 @@ async function togglePause(button) {
   }
 }
 
-async function saveBandwidthLimit(input) {
+function renderBandwidthUI(limitMbps) {
+  const box = $("#bwLimitBox");
+  const toggle = $("#bwLimitToggle");
+  const input = $("#bwLimitInput");
+  if (!box || !toggle || !input) return;
+  const enabled = Number(limitMbps) > 0;
+  bwActive = enabled;
+  if (enabled) {
+    bwLastLimit = Math.round(Number(limitMbps) * 10) / 10;
+    if (document.activeElement !== input) input.value = String(bwLastLimit);
+  } else if (document.activeElement !== input) {
+    input.value = String(bwLastLimit);
+  }
+  input.disabled = !enabled;
+  toggle.setAttribute("aria-checked", enabled ? "true" : "false");
+  toggle.title = enabled ? "点击关闭 NAS 限速（不限速）" : "点击开启 NAS 限速";
+  box.classList.toggle("off", !enabled);
+}
+
+async function updateBandwidthLimit(value) {
+  const input = $("#bwLimitInput");
   if (!input || input.dataset.saving === "1") return;
-  const raw = Number(input.value);
+  const raw = Number(value);
   if (!Number.isFinite(raw) || raw < 0 || raw > 10000) {
-    showToast("限速需为 0～10000 之间的数字（Mbps），0 表示不限速");
+    showToast("限速需为 0～10000 之间的数字（Mbps）");
+    renderBandwidthUI(bwActive ? bwLastLimit : 0);
     return;
   }
-  const value = Math.round(raw * 10) / 10;
+  const capped = Math.round(raw * 10) / 10;
+  const prevActive = bwActive;
+  const prevLast = bwLastLimit;
   input.dataset.saving = "1";
-  input.disabled = true;
   try {
     const data = await apiFetch("/api/bandwidth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ limit_mbps: value }),
+      body: JSON.stringify({ limit_mbps: capped }),
     });
-    input.value = String(data.limit_mbps);
+    renderBandwidthUI(data.limit_mbps);
     showToast(
       data.limit_mbps > 0
         ? `NAS 限速已设为 ${data.limit_mbps} Mbps`
-        : "已取消 NAS 限速",
+        : "已关闭 NAS 限速",
       "success"
     );
   } catch (err) {
+    bwActive = prevActive;
+    bwLastLimit = prevLast;
+    renderBandwidthUI(bwActive ? bwLastLimit : 0);
     showToast(err.message);
   } finally {
     delete input.dataset.saving;
-    input.disabled = false;
+    input.disabled = !bwActive;
+  }
+}
+
+function saveBandwidthLimit(input) {
+  if (!input || input.dataset.saving === "1") return;
+  const raw = Number(input.value);
+  if (!Number.isFinite(raw) || raw < 0 || raw > 10000) {
+    showToast("限速需为 0～10000 之间的数字（Mbps），0 或关闭开关表示不限速");
+    input.value = String(bwLastLimit);
+    return;
+  }
+  if (raw <= 0) {
+    updateBandwidthLimit(0);
+    return;
+  }
+  bwLastLimit = Math.round(raw * 10) / 10;
+  updateBandwidthLimit(raw);
+}
+
+function toggleBandwidthLimit() {
+  if (bwActive) {
+    updateBandwidthLimit(0);
+  } else {
+    updateBandwidthLimit(bwLastLimit > 0 ? bwLastLimit : 400);
   }
 }
 
@@ -3441,8 +3492,7 @@ function renderSysMonitor(data) {
     bwInput.dataset.saving !== "1" &&
     document.activeElement !== bwInput
   ) {
-    const next = String(Math.round(data.bandwidth_limit_mbps * 10) / 10);
-    if (bwInput.value !== next) bwInput.value = next;
+    renderBandwidthUI(data.bandwidth_limit_mbps);
   }
   const excludeInput = $("#excludeInput");
   if (excludeInput && data && Array.isArray(data.exclude_folders)) {
@@ -3599,6 +3649,8 @@ async function init() {
   $("#batchBtn").addEventListener("click", (event) => submitBatch(event.currentTarget));
   $("#stopAllBtn").addEventListener("click", (event) => stopAllJobs(event.currentTarget));
   $("#pauseBtn").addEventListener("click", (event) => togglePause(event.currentTarget));
+  const bwToggle = $("#bwLimitToggle");
+  if (bwToggle) bwToggle.addEventListener("click", toggleBandwidthLimit);
   const bwInput = $("#bwLimitInput");
   if (bwInput) {
     bwInput.addEventListener("change", () => saveBandwidthLimit(bwInput));

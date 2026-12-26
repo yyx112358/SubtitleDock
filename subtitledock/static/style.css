@@ -119,13 +119,19 @@ h2 {
   margin-bottom: 8px;
 }
 
-.section-head h2 { margin: 0; }
+.section-head h2 {
+  flex: 0 0 auto;
+  margin: 0;
+  white-space: nowrap;
+}
 
 .section-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .primary.compact {
@@ -1914,24 +1920,95 @@ body.nas-locked { overflow: hidden; }
 .bw-limit {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
+  padding: 4px 10px 4px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: #f8fafc;
   color: var(--muted);
   font-size: 12.5px;
+  line-height: 1.4;
   white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.bw-limit:hover,
+.bw-limit:focus-within {
+  border-color: #cbd5e1;
+  background: #fff;
+}
+
+.bw-limit.off {
+  color: #9ca3af;
+  background: #f1f5f9;
+  border-color: #e2e8f0;
+}
+
+.bw-limit .bw-label { font-weight: 500; }
+
+.bw-limit .bw-switch {
+  position: relative;
+  flex: none;
+  width: 30px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: #cbd5e1;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.bw-limit .bw-switch:hover:not(:disabled) { background: #94a3b8; }
+
+.bw-limit .bw-switch[aria-checked="true"],
+.bw-limit .bw-switch[aria-checked="true"]:hover:not(:disabled) {
+  background: var(--primary);
+}
+
+.bw-limit .bw-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.25);
+  transition: transform 0.15s ease;
+}
+
+.bw-limit .bw-switch[aria-checked="true"]::after { transform: translateX(12px); }
+
+.bw-limit .bw-switch:focus-visible {
+  outline: 2px solid #93c5fd;
+  outline-offset: 2px;
 }
 
 .bw-limit input {
-  width: 68px;
-  padding: 5px 6px;
+  width: 62px;
+  padding: 3px 6px;
   font-size: 12.5px;
   text-align: right;
   color: var(--text);
   background: #fff;
   border: 1px solid var(--border);
   border-radius: 8px;
+  font-variant-numeric: tabular-nums;
 }
 
-.bw-limit input:disabled { opacity: 0.6; }
+.bw-limit input:focus {
+  outline: none;
+  border-color: #93c5fd;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.15);
+}
+
+.bw-limit input:disabled {
+  opacity: 0.5;
+  background: #eef2f7;
+  cursor: not-allowed;
+}
 
 .exclude-dirs {
   display: flex;
