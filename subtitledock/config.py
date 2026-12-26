@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     # source files are copied locally through the shared throttle so ffmpeg
     # does not bypass the cap, and publish/verify loops are paced as well.
     nas_bandwidth_limit_mbps: float = Field(default=0.0, ge=0.0, le=10000.0)
+    # Folders skipped by recursive inbox scans: comma/newline separated folder
+    # names (matched at any depth) or inbox-relative paths (e.g. tv/done).
+    # The web UI can override and persist this at runtime in
+    # data/exclude_dirs.txt, which takes precedence over this default.
+    inbox_exclude_dirs: str = ""
     # Read back the staged replacement file and compare SHA-256 before the
     # atomic swap. Very safe, but on a slow share it is another full read;
     # disabling still checks byte size and ffprobe stream layout.

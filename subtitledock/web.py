@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
-from . import __version__, bandwidth
+from . import __version__, bandwidth, exclude
 from .asr import device_info
 from .config import Settings
 from .errors import JobActiveError
@@ -34,6 +34,7 @@ from .schemas import (
     ArtifactOut,
     BandwidthLimitIn,
     BatchRequest,
+    ExcludeFoldersIn,
     BatchResponse,
     InboxDuration,
     InboxFile,
@@ -187,6 +188,9 @@ def create_app(
     bandwidth.configure(
         bandwidth.load_limit(settings.data_dir, settings.nas_bandwidth_limit_mbps)
     )
+    exclude.configure(
+        exclude.load_entries(settings.data_dir, settings.inbox_exclude_dirs)
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -277,6 +281,7 @@ def create_app(
         "/api/health",
         "/api/system",
         "/api/bandwidth",
+        "/api/exclude",
         "/api/nas/status",
         "/api/nas/mount",
         "/api/nas/forget",
@@ -359,6 +364,8 @@ def create_app(
             relative = path.relative_to(root)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="文件名无效") from exc
+        if exclude.is_excluded(relative.parent.as_posix()):
+            raise HTTPException(status_code=400, detail="该视频所在的文件夹已在排除列表中")
         if not path.is_file():
             raise HTTPException(status_code=404, detail="本地视频文件夹中找不到该文件")
         return path, relative.as_posix()
@@ -380,12 +387,16 @@ def create_app(
             return
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             current = Path(dirpath)
+            relative_here = current.relative_to(root).as_posix()
             dirnames[:] = sorted(
                 name
                 for name in dirnames
                 if not name.startswith(".")
                 and name not in SKIP_SCAN_DIRS
                 and not (current / name).is_symlink()
+                and not exclude.is_excluded(
+                    name if relative_here == "." else f"{relative_here}/{name}"
+                )
             )
             for filename in sorted(filenames):
                 if filename.startswith("."):
@@ -625,6 +636,23 @@ def create_app(
             logger.warning("cannot persist bandwidth limit: %s", exc)
         return {"limit_mbps": bandwidth.current_limit_mbps(), "enabled": limit > 0}
 
+    @app.get("/api/exclude")
+    def get_exclude_folders() -> dict:
+        folders = exclude.current()
+        return {"folders": folders, "enabled": bool(folders)}
+
+    @app.post("/api/exclude")
+    def set_exclude_folders(req: ExcludeFoldersIn) -> dict:
+        try:
+            folders = exclude.configure(req.folders)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            exclude.save_entries(settings.data_dir, folders)
+        except OSError as exc:
+            logger.warning("cannot persist exclude folders: %s", exc)
+        return {"folders": exclude.current(), "enabled": bool(folders)}
+
     @app.get("/api/system")
     def system_status() -> dict:
         """Lightweight CPU/GPU readings for the bottom-right status widget."""
@@ -632,6 +660,7 @@ def create_app(
         data["paused"] = manager.is_paused
         data["paused_at"] = manager.paused_at
         data["bandwidth_limit_mbps"] = bandwidth.current_limit_mbps()
+        data["exclude_folders"] = exclude.current()
         return data
 
     @app.get("/api/health")

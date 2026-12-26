@@ -255,3 +255,7 @@ class BatchResponse(BaseModel):
 
 class BandwidthLimitIn(BaseModel):
     limit_mbps: float = Field(ge=0.0, le=10000.0)
+
+
+class ExcludeFoldersIn(BaseModel):
+    folders: list[str] = Field(default_factory=list, max_length=200)

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from subtitledock.config import Settings
-from subtitledock import bandwidth
+from subtitledock import bandwidth, exclude
 
 FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
@@ -22,6 +22,13 @@ def _reset_bandwidth():
     bandwidth.configure(0.0)
     yield
     bandwidth.configure(0.0)
+
+
+@pytest.fixture(autouse=True)
+def _reset_exclude():
+    exclude.configure([])
+    yield
+    exclude.configure([])
 
 
 @pytest.fixture

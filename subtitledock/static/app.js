@@ -144,6 +144,7 @@ let jobSearchQuery = "";
 let queuePaused = false;
 let queuePausedAt = null;
 let pauseBusy = false;
+let excludeFolders = [];
 let inboxLoading = false;
 let inboxReloadPending = false;
 let inboxGeneration = 0;
@@ -1173,6 +1174,9 @@ async function submitBatch(button) {
     title: "批量处理全部视频",
     message:
       "将递归扫描本地视频文件夹，并按当前参数提交视频。" +
+      (excludeFolders.length
+        ? `已排除文件夹：${excludeFolders.join("、")}（不会扫描）；`
+        : "") +
       (skipProcessed
         ? "已成功处理且文件未变化的视频会自动跳过；"
         : "已取消“跳过已处理”，将强制重新处理已有记录的视频；") +
@@ -2573,6 +2577,49 @@ async function saveBandwidthLimit(input) {
   }
 }
 
+function parseExcludeInput(value) {
+  const seen = new Set();
+  const folders = [];
+  String(value || "")
+    .split(/[\n,;，；]+/)
+    .forEach((part) => {
+      const entry = part.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+      if (!entry) return;
+      const key = entry.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      folders.push(entry);
+    });
+  return folders;
+}
+
+async function saveExcludeFolders(input) {
+  if (!input || input.dataset.saving === "1") return;
+  const folders = parseExcludeInput(input.value);
+  input.dataset.saving = "1";
+  input.disabled = true;
+  try {
+    const data = await apiFetch("/api/exclude", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ folders }),
+    });
+    excludeFolders = Array.isArray(data.folders) ? data.folders.slice() : [];
+    input.value = excludeFolders.join(", ");
+    showToast(
+      excludeFolders.length
+        ? `已排除 ${excludeFolders.length} 个文件夹：${excludeFolders.join("、")}`
+        : "已清空排除文件夹",
+      "success"
+    );
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    delete input.dataset.saving;
+    input.disabled = false;
+  }
+}
+
 async function retryJob(job, button) {
   const originalText = button.textContent;
   button.disabled = true;
@@ -3397,6 +3444,17 @@ function renderSysMonitor(data) {
     const next = String(Math.round(data.bandwidth_limit_mbps * 10) / 10);
     if (bwInput.value !== next) bwInput.value = next;
   }
+  const excludeInput = $("#excludeInput");
+  if (excludeInput && data && Array.isArray(data.exclude_folders)) {
+    excludeFolders = data.exclude_folders.slice();
+    if (
+      excludeInput.dataset.saving !== "1" &&
+      document.activeElement !== excludeInput
+    ) {
+      const next = excludeFolders.join(", ");
+      if (excludeInput.value !== next) excludeInput.value = next;
+    }
+  }
   const cpuPercent = sysMonitorNumber(data && data.cpu ? data.cpu.percent : null);
   updateSysRow("#sysCpuFill", "#sysCpuValue", cpuPercent, "--%");
   const cpuValue = $("#sysCpuValue");
@@ -3548,6 +3606,16 @@ async function init() {
       if (event.key === "Enter") {
         event.preventDefault();
         bwInput.blur();
+      }
+    });
+  }
+  const excludeInput = $("#excludeInput");
+  if (excludeInput) {
+    excludeInput.addEventListener("change", () => saveExcludeFolders(excludeInput));
+    excludeInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        excludeInput.blur();
       }
     });
   }

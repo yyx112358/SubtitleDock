@@ -2041,6 +2041,57 @@ def test_pause_resume_endpoints(settings):
         }
 
 
+def test_exclude_folders_api_and_batch_scan(settings):
+    settings.ensure_dirs()
+    inbox = settings.inbox_dir
+    (inbox / "keep").mkdir()
+    (inbox / "backup").mkdir()
+    (inbox / "tv" / "done").mkdir(parents=True)
+    (inbox / "keep" / "a.mp4").write_bytes(b"video")
+    (inbox / "backup" / "b.mp4").write_bytes(b"video")
+    (inbox / "tv" / "done" / "c.mp4").write_bytes(b"video")
+    (inbox / "tv" / "d.mp4").write_bytes(b"video")
+    options = {"target_lang": "en", "source_lang": "en", "output_mode": "sidecar"}
+    with _client(settings) as client:
+        assert client.get("/api/exclude").json() == {"folders": [], "enabled": False}
+        assert client.get("/api/system").json()["exclude_folders"] == []
+        saved = client.post(
+            "/api/exclude", json={"folders": [" backup ", "tv/done", "backup"]}
+        )
+        assert saved.status_code == 200
+        assert saved.json() == {"folders": ["backup", "tv/done"], "enabled": True}
+        assert client.get("/api/system").json()["exclude_folders"] == [
+            "backup",
+            "tv/done",
+        ]
+        assert client.post("/api/exclude", json={"folders": ["../x"]}).status_code == 400
+        response = client.post(
+            "/api/jobs/batch",
+            json={"options": options, "recursive": True, "limit": 10},
+        )
+        assert response.status_code == 200, response.text
+        names = {job["input_name"] for job in response.json()["jobs"]}
+        assert names == {"keep/a.mp4", "tv/d.mp4"}
+        for job in response.json()["jobs"]:
+            assert _wait_job(client, job["id"])["status"] == "done"
+        blocked = client.post(
+            "/api/jobs", json={"filename": "backup/b.mp4", "options": options}
+        )
+        assert blocked.status_code == 400
+    # A new app instance (simulating a restart) restores the saved excludes.
+    with _client(settings) as client:
+        assert client.get("/api/exclude").json() == {
+            "folders": ["backup", "tv/done"],
+            "enabled": True,
+        }
+        cleared = client.post("/api/exclude", json={"folders": []})
+        assert cleared.json() == {"folders": [], "enabled": False}
+    # An explicitly saved empty list must win over the env default after restart.
+    (settings.data_dir / "exclude_dirs.txt").write_text("", encoding="utf-8")
+    with _client(settings) as client:
+        assert client.get("/api/exclude").json()["folders"] == []
+
+
 def test_bandwidth_limit_api_is_runtime_adjustable_and_persisted(settings):
     settings.ensure_dirs()
     with _client(settings) as client:

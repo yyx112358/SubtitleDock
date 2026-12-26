@@ -252,7 +252,7 @@
           本地模式通过 <code>.env</code> 中的 <code>INBOX_HOST_PATH</code>（或启动参数 <code>--inbox-path</code>）指定视频目录；
           NAS 模式登录后可点击“选择文件夹”切换共享内的任意目录。处理时不会上传或复制原视频；
           “仅字幕”和回退模式会把 SRT 放在原视频同目录，“内嵌并替换原视频”成功后不会留下 SRT 文件。
-          “批量处理全部”会递归扫描当前文件夹下的子目录，并提交所有视频。
+          “批量处理全部”会递归扫描当前文件夹下的子目录，并提交所有视频（“排除文件夹”中的目录及其子目录会跳过）。
           在任务卡片上点击“跳过”后，视频会回到此列表并显示“已跳过”标记，可直接重新处理。
         </p>
         <div class="inbox-folder-bar" id="inboxFolderBar">
@@ -260,6 +260,10 @@
           <code id="inboxFolderPath">-</code>
           <button type="button" class="ghost compact hidden" id="nasFolderBtn">选择文件夹</button>
         </div>
+        <label class="exclude-dirs" title="批量扫描时跳过的文件夹：只写名称匹配任意层级的同名文件夹（如 backup、@eaDir），写相对路径只排除指定位置（如 tv/done）；多个用逗号分隔，留空表示不排除。修改后立即生效并保存，无需重启">
+          <span>排除文件夹</span>
+          <input type="text" id="excludeInput" placeholder="例如 backup, @eaDir, tv/done" autocomplete="off" aria-label="排除文件夹列表">
+        </label>
         <label class="vad-toggle">
           <input type="checkbox" id="skipProcessed" checked>
           <span>
