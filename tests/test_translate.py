@@ -113,6 +113,14 @@ def test_translate_batches_and_preserves_cues(settings):
     assert [cue.start for cue in result] == [float(i) for i in range(1, 6)]
     assert progress[-1] == 1.0
     assert live_events[-1] == ("line 5", "Tline 5", 1.0, 5.0, 5.9)
+    # Every cue in a batch must be reported (not only the last cue of each batch).
+    reported: list[tuple[str, str]] = []
+    for source, translation, *_ in live_events:
+        if not reported or reported[-1] != (source, translation):
+            reported.append((source, translation))
+    assert reported == [(f"line {i}", f"Tline {i}") for i in range(1, 6)]
+    fractions = [fraction for _, _, fraction, *_ in live_events]
+    assert fractions == sorted(fractions)
     # A later batch should include a translation from the previous batch as context.
     assert "Tline 2" in calls[1]
 

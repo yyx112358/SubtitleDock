@@ -1181,6 +1181,48 @@ def test_pipeline_replace_reads_local_source_copy_for_extract_and_mux(
 
 
 @requires_ffmpeg
+def test_pipeline_bandwidth_limit_caches_source_locally(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    _install_fake_asr(monkeypatch)
+    settings.preview_translation = False
+    assert settings.cache_source_local is False
+    settings.nas_bandwidth_limit_mbps = 80.0
+    nas_dir = tmp_path / "nas-bandwidth"
+    nas_dir.mkdir()
+    video = nas_dir / "limited.mp4"
+    shutil.copyfile(sample_video, video)
+    work_dir = tmp_path / "work-bandwidth"
+
+    seen: dict[str, object] = {}
+    real_extract = pipeline.extract_audio
+
+    def spy_extract(source, *args, **kwargs):
+        seen["extract"] = source
+        return real_extract(source, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "extract_audio", spy_extract)
+
+    pipeline.run_pipeline(
+        video,
+        JobParams(target_lang="en", source_lang="en", output_mode="replace", mux=True),
+        settings,
+        work_dir,
+        tmp_path / "out-bandwidth",
+        lambda *args, **kwargs: None,
+        lambda: None,
+    )
+    try:
+        local_copy = work_dir / "source.mp4"
+        assert local_copy.is_file()
+        assert seen["extract"] == local_copy
+    finally:
+        from subtitledock import bandwidth
+
+        bandwidth.configure(0.0)
+
+
+@requires_ffmpeg
 def test_pipeline_replace_reads_original_when_source_cache_disabled(
     settings, sample_video, tmp_path, monkeypatch
 ):

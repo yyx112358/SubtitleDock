@@ -953,25 +953,31 @@ class LLMTranslator:
                 len(translated),
                 total_cues,
             )
+        def emit_live_batch(
+            batch: list[tuple[int, Cue]], before: float, after: float
+        ) -> None:
+            if live_cb is None:
+                return
+            count = len(batch)
+            for offset, (item_id, cue) in enumerate(batch, 1):
+                text = translated.get(item_id)
+                if text is None:
+                    continue
+                fraction = before + (after - before) * offset / count
+                live_cb(cue.text, text, fraction, cue.start, cue.end)
+
         with self._make_client() as client:
             batches = self._batch_cues(cues, max_cues, max_batch_chars)
             done = 0
             for batch in batches:
                 cancel_check()
                 ids = [item_id for item_id, _ in batch]
-                last_id, last_cue = batch[-1]
                 if all(item_id in translated for item_id in ids):
+                    before_fraction = main_progress_span * done / total_cues
                     done += len(batch)
                     fraction = main_progress_span * done / total_cues
                     progress_cb(fraction)
-                    if live_cb is not None:
-                        live_cb(
-                            last_cue.text,
-                            translated[last_id],
-                            fraction,
-                            last_cue.start,
-                            last_cue.end,
-                        )
+                    emit_live_batch(batch, before_fraction, fraction)
                     continue
                 first_id = ids[0]
                 context = [
@@ -1009,17 +1015,11 @@ class LLMTranslator:
                     self._save_translation_checkpoint(
                         checkpoint, fingerprint, translated, self.usage, reviewed
                     )
+                before_fraction = main_progress_span * done / total_cues
                 done += len(batch)
                 fraction = main_progress_span * done / total_cues
                 progress_cb(fraction)
-                if live_cb is not None:
-                    live_cb(
-                        last_cue.text,
-                        translated[last_id],
-                        fraction,
-                        last_cue.start,
-                        last_cue.end,
-                    )
+                emit_live_batch(batch, before_fraction, fraction)
 
             # Review every batch once after the full draft exists: send back
             # [ASR source, draft translation] pairs so the model can catch

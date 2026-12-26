@@ -37,6 +37,8 @@ def settings(tmp_path: Path) -> Settings:
         # Keep source caching deterministic regardless of the local .env;
         # tests for the caching path opt in explicitly.
         cache_source_local=False,
+        # Keep bandwidth throttling off in tests unless a test opts in.
+        nas_bandwidth_limit_mbps=0.0,
     )
 
 

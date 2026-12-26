@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from . import bandwidth
 from .errors import JobCancelled, PipelineError, ReplaceFallback
 from .files import safe_output_stem
 from .languages import (
@@ -918,6 +919,7 @@ def sha256_file(
             if not chunk:
                 break
             digest.update(chunk)
+            bandwidth.throttle(len(chunk), cancel_check)
             done += len(chunk)
             if progress_cb is not None and total > 0:
                 progress_cb(min(1.0, done / total))
@@ -995,6 +997,7 @@ def publish_replaced_video(
                 if not chunk:
                     break
                 fout.write(chunk)
+                bandwidth.throttle(len(chunk), cancel_check)
                 if source_digest is not None:
                     source_digest.update(chunk)
                 done += len(chunk)

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 from urllib.parse import urlparse
 
+from . import bandwidth
 from .asr import transcribe_audio
 from .config import Settings
 from .errors import JobCancelled, JobRestart, PipelineError, ReplaceFallback
@@ -192,6 +193,7 @@ def _cache_local_source(
                 if not chunk:
                     break
                 fout.write(chunk)
+                bandwidth.throttle(len(chunk), cancel_check)
                 done += len(chunk)
                 if total_size > 0:
                     fraction = min(1.0, done / total_size)
@@ -553,6 +555,7 @@ def run_pipeline(
     work_dir = Path(work_dir)
     output_dir = Path(output_dir)
     warnings: list[str] = []
+    bandwidth.configure(settings.nas_bandwidth_limit_mbps)
 
     def emit(stage: Stage, progress: float, **details: object) -> None:
         report(stage, max(0.0, min(100.0, float(progress))), **details)
@@ -621,10 +624,12 @@ def run_pipeline(
         source_size = int(input_path.stat().st_size)
     except OSError:
         source_size = 0
+    cache_source_wanted = (
+        settings.cache_source_local and (replace_mode or should_mux)
+    ) or bandwidth.enabled()
     if (
-        settings.cache_source_local
+        cache_source_wanted
         and media.has_video
-        and (replace_mode or should_mux)
         and source_size > 0
         and cache_candidate.is_file()
     ):
@@ -656,9 +661,8 @@ def run_pipeline(
             ):
                 emit(Stage.EXTRACTING, 2.0, waiting_for="")
                 if (
-                    settings.cache_source_local
+                    cache_source_wanted
                     and media.has_video
-                    and (replace_mode or should_mux)
                     and source_cache is None
                     and source_size > 0
                 ):

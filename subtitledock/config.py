@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     # enable it when the inbox share is much slower than local disk (e.g. Docker
     # Desktop user-mode networking or a slow remote mount).
     cache_source_local: bool = False
+    # Simple aggregate cap (megabits/s) for bulk NAS reads/writes (source
+    # streaming + publish copies/verification). 0 disables it. When enabled,
+    # source files are copied locally through the shared throttle so ffmpeg
+    # does not bypass the cap, and publish/verify loops are paced as well.
+    nas_bandwidth_limit_mbps: float = Field(default=0.0, ge=0.0, le=10000.0)
     # Read back the staged replacement file and compare SHA-256 before the
     # atomic swap. Very safe, but on a slow share it is another full read;
     # disabling still checks byte size and ffprobe stream layout.
