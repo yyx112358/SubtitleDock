@@ -1373,3 +1373,55 @@ def test_cached_chinese_transcript_is_simplified(tmp_path):
     )
     assert raw is not None
     assert raw.segments[0].text == "這是漢字"
+
+
+def test_pipeline_skips_cached_chinese_transcript_when_option_enabled(
+    tmp_path, settings, monkeypatch
+):
+    from subtitledock import pipeline, skipzh
+    from subtitledock.errors import SourceLanguageSkipped
+    from subtitledock.schemas import JobParams
+
+    skipzh.configure(True)
+    params = JobParams(target_lang="zh", source_lang="auto")
+    work_dir = tmp_path / "work"
+    output_dir = tmp_path / "out"
+    work_dir.mkdir()
+    model_name = (params.model or settings.asr_model).strip()
+    signature = pipeline._asr_signature(model_name, params, settings)
+    (work_dir / "transcript.json").write_text(
+        json.dumps(
+            {
+                "input": "cn.mp4",
+                "model": model_name,
+                "detected_language": "zh",
+                "language_probability": 0.97,
+                "duration": 2.0,
+                "segments": [
+                    {"start": 0.0, "end": 1.0, "text": "你好", "words": []},
+                ],
+                "asr_signature": signature,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (work_dir / "transcript.signature").write_text(signature, encoding="utf-8")
+    video = tmp_path / "cn.mp4"
+    video.write_bytes(b"x")
+
+    def fail(*args, **kwargs):
+        raise AssertionError("ASR path must not run for a skipped Chinese transcript")
+
+    monkeypatch.setattr(pipeline, "extract_audio", fail)
+    monkeypatch.setattr(pipeline, "transcribe_audio", fail)
+    with pytest.raises(SourceLanguageSkipped):
+        pipeline.run_pipeline(
+            video,
+            params,
+            settings,
+            work_dir,
+            output_dir,
+            lambda *args, **kwargs: None,
+            lambda: None,
+        )

@@ -259,3 +259,7 @@ class BandwidthLimitIn(BaseModel):
 
 class ExcludeFoldersIn(BaseModel):
     folders: list[str] = Field(default_factory=list, max_length=200)
+
+
+class SkipChineseIn(BaseModel):
+    enabled: bool

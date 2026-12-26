@@ -19,7 +19,13 @@ from pathlib import Path
 from typing import Callable
 
 from .config import Settings
-from .errors import JobActiveError, JobCancelled, JobRestart, SubtitleDockError
+from .errors import (
+    JobActiveError,
+    JobCancelled,
+    JobRestart,
+    SourceLanguageSkipped,
+    SubtitleDockError,
+)
 from .files import safe_output_stem
 from .media import find_existing_target_subtitles
 from .nas import is_cifs_mounted
@@ -2231,6 +2237,18 @@ class JobManager:
                         ",".join(sorted(changes)) or "none",
                     )
                     continue
+        except SourceLanguageSkipped as exc:
+            self.store.update(
+                job_id,
+                status=JobStatus.SKIPPED,
+                stage=Stage.SKIPPED,
+                waiting_for=None,
+                detected_language=exc.language or None,
+                error=str(exc),
+                **settle_wait_fields(),
+                finished_at=utc_now_iso(),
+            )
+            logger.info("job %s auto-skipped (chinese source): %s", job_id, exc)
         except JobCancelled:
             with self._state_lock:
                 skipped = job_id in self._skip_flags

@@ -36,3 +36,10 @@ def test_load_and_save_roundtrip_and_fallback(tmp_path):
     assert exclude.load_entries(data_dir, "backup") == ["Drafts", "tv/done"]
     exclude.save_entries(data_dir, [])
     assert exclude.load_entries(data_dir, "backup") == []
+
+
+def test_match_rule_reports_the_matching_entry():
+    exclude.configure(["Backup", "tv/done"])
+    assert exclude.match_rule("a/backup/x") == "Backup"
+    assert exclude.match_rule("tv/Done") == "tv/done"
+    assert exclude.match_rule("tv/other") is None

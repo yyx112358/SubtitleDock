@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
-from . import __version__, bandwidth, exclude
+from . import __version__, bandwidth, exclude, skipzh
 from .asr import device_info
 from .config import Settings
 from .errors import JobActiveError
@@ -35,6 +35,7 @@ from .schemas import (
     BandwidthLimitIn,
     BatchRequest,
     ExcludeFoldersIn,
+    SkipChineseIn,
     BatchResponse,
     InboxDuration,
     InboxFile,
@@ -191,6 +192,9 @@ def create_app(
     exclude.configure(
         exclude.load_entries(settings.data_dir, settings.inbox_exclude_dirs)
     )
+    skipzh.configure(
+        skipzh.load_enabled(settings.data_dir, settings.asr_skip_chinese_source)
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -282,6 +286,7 @@ def create_app(
         "/api/system",
         "/api/bandwidth",
         "/api/exclude",
+        "/api/skip-zh",
         "/api/nas/status",
         "/api/nas/mount",
         "/api/nas/forget",
@@ -653,6 +658,19 @@ def create_app(
             logger.warning("cannot persist exclude folders: %s", exc)
         return {"folders": exclude.current(), "enabled": bool(folders)}
 
+    @app.get("/api/skip-zh")
+    def get_skip_chinese_source() -> dict:
+        return {"enabled": skipzh.enabled()}
+
+    @app.post("/api/skip-zh")
+    def set_skip_chinese_source(req: SkipChineseIn) -> dict:
+        enabled = skipzh.configure(req.enabled)
+        try:
+            skipzh.save_enabled(settings.data_dir, enabled)
+        except OSError as exc:
+            logger.warning("cannot persist skip-chinese setting: %s", exc)
+        return {"enabled": skipzh.enabled()}
+
     @app.get("/api/system")
     def system_status() -> dict:
         """Lightweight CPU/GPU readings for the bottom-right status widget."""
@@ -661,6 +679,7 @@ def create_app(
         data["paused_at"] = manager.paused_at
         data["bandwidth_limit_mbps"] = bandwidth.current_limit_mbps()
         data["exclude_folders"] = exclude.current()
+        data["skip_chinese_source"] = skipzh.enabled()
         return data
 
     @app.get("/api/health")
@@ -726,6 +745,59 @@ def create_app(
         with duration_lock:
             duration_cache[str(path)] = (size, mtime, duration)
         return duration
+
+    @app.get("/api/inbox/dirs")
+    def inbox_dirs(path: str = "") -> dict:
+        """List subdirectories under the inbox root for the exclude picker."""
+        try:
+            relative = normalize_subpath(path)
+        except NasError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        root = mounter.inbox_path().resolve()
+        if not root.is_dir():
+            raise HTTPException(status_code=404, detail="本地视频文件夹不存在")
+        target = root.joinpath(*relative.split("/")) if relative else root
+        if target.is_symlink() or not target.is_dir():
+            raise HTTPException(status_code=404, detail="文件夹不存在。")
+        try:
+            target.resolve().relative_to(root)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="文件夹路径无效。") from exc
+        dirs: list[dict[str, object]] = []
+        try:
+            with os.scandir(target) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name.startswith(".") or name in SKIP_SCAN_DIRS:
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    child = f"{relative}/{name}" if relative else name
+                    rule = exclude.match_rule(child)
+                    dirs.append(
+                        {
+                            "name": name,
+                            "path": child,
+                            "excluded": rule is not None,
+                            "direct": rule is not None and rule.lower() == child.lower(),
+                            "rule": rule,
+                        }
+                    )
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"无法读取文件夹：{exc}") from exc
+        dirs.sort(key=lambda item: str(item["name"]).lower())
+        parent = ""
+        if relative:
+            parent = relative.rsplit("/", 1)[0] if "/" in relative else ""
+        return {
+            "path": relative,
+            "parent": parent if relative else None,
+            "dirs": dirs,
+            "folders": exclude.current(),
+        }
 
     @app.get("/api/inbox", response_model=list[InboxFile])
     def list_inbox() -> list[InboxFile]:

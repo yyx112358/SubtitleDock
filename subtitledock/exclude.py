@@ -74,21 +74,26 @@ def current() -> list[str]:
         return [entry for entry, _ in _entries]
 
 
-def is_excluded(relative_dir: str | Path) -> bool:
-    """True when ``relative_dir`` (relative to the inbox root) is excluded."""
+def match_rule(relative_dir: str | Path) -> str | None:
+    """Return the exclusion entry matching ``relative_dir``, or ``None``."""
     text = str(relative_dir).replace("\\", "/").strip("/")
     parts = tuple(part.lower() for part in text.split("/") if part and part != ".")
     if not parts:
-        return False
+        return None
     with _lock:
         rules = list(_entries)
-    for _, pattern in rules:
+    for entry, pattern in rules:
         if len(pattern) == 1:
             if pattern[0] in parts:
-                return True
+                return entry
         elif parts[: len(pattern)] == pattern:
-            return True
-    return False
+            return entry
+    return None
+
+
+def is_excluded(relative_dir: str | Path) -> bool:
+    """True when ``relative_dir`` (relative to the inbox root) is excluded."""
+    return match_rule(relative_dir) is not None
 
 
 def load_entries(

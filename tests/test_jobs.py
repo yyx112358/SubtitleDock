@@ -1758,3 +1758,32 @@ def test_retry_handles_stale_nas_path_without_crashing(settings, tmp_path, monke
     retried, reused_n, skipped = manager.retry_failed_jobs()
     assert retried == 0
     assert skipped >= 1
+
+
+def test_auto_skipped_chinese_job_is_recorded_as_skipped(settings):
+    from subtitledock.errors import SourceLanguageSkipped
+
+    settings.ensure_dirs()
+    video = settings.inbox_dir / "cn.mp4"
+    video.write_bytes(b"video")
+
+    def runner(*args, **kwargs):
+        raise SourceLanguageSkipped("zh", 0.97)
+
+    manager = JobManager(settings, runner=runner)
+    manager.start()
+    try:
+        record = manager.submit(JobParams(target_lang="zh"), video, "cn.mp4")
+        skipped = _wait_for(
+            lambda: (
+                current
+                if (current := manager.store.get(record.id)) is not None
+                and current.status == JobStatus.SKIPPED
+                else None
+            )
+        )
+        assert skipped.stage == Stage.SKIPPED
+        assert skipped.detected_language == "zh"
+        assert "中文" in (skipped.error or "")
+    finally:
+        manager.shutdown()

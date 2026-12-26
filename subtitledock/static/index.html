@@ -261,10 +261,11 @@
           <button type="button" class="ghost compact hidden" id="nasFolderBtn">选择文件夹</button>
         </div>
         <div class="inbox-settings">
-          <label class="exclude-dirs" title="批量扫描时跳过的文件夹：只写名称匹配任意层级的同名文件夹（如 backup、@eaDir），写相对路径只排除指定位置（如 tv/done）；多个用逗号分隔，留空表示不排除。修改后立即生效并保存，无需重启">
+          <div class="exclude-dirs">
             <span>排除文件夹</span>
-            <input type="text" id="excludeInput" placeholder="例如 backup, @eaDir, tv/done" autocomplete="off" aria-label="排除文件夹列表">
-          </label>
+            <button type="button" class="exclude-summary empty" id="excludeSummary" title="批量扫描时跳过的文件夹。点击打开文件夹选择窗口修改，立即生效并保存。">未排除任何文件夹</button>
+            <button type="button" class="ghost compact" id="excludePickBtn" title="打开文件夹选择窗口，勾选要排除的文件夹">选择文件夹…</button>
+          </div>
           <div class="bw-limit" id="bwLimitBox" title="NAS 读写总带宽上限（Mbps）。打开或关闭、修改数值后立即生效并保存，无需重启">
             <button type="button" class="bw-switch" id="bwLimitToggle" role="switch" aria-checked="true" aria-label="启用 NAS 限速" title="点击关闭 NAS 限速（不限速）"></button>
             <span class="bw-label">NAS 限速</span>
@@ -278,6 +279,13 @@
             <strong>跳过已处理</strong>：批量提交时自动跳过已成功处理且原视频未变化的视频（参数或语言变化时会重新处理）；
             取消勾选则忽略历史记录，强制全部重新处理。
             视频同目录或视频内已有目标语言字幕时会自动跳过，再弹窗确认是否仍要处理。
+          </span>
+        </label>
+        <label class="vad-toggle">
+          <input type="checkbox" id="skipChineseSource">
+          <span>
+            <strong>跳过中文原声</strong>：检测到原声为中文时自动跳过任务（不生成字幕，也不占用完整识别时间）；
+            仅当源语言为“自动检测”时生效。修改后立即生效并保存。
           </span>
         </label>
         <div id="inboxList" class="row-list"></div>
@@ -412,6 +420,29 @@
       <div class="confirm-actions">
         <button type="button" class="ghost" id="nasFolderCancel">取消</button>
         <button type="button" class="primary" id="nasFolderSelect">选择当前文件夹</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="excludeOverlay" class="confirm-overlay folder-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="excludeTitle">
+    <div class="folder-box exclude-box">
+      <div class="folder-head">
+        <div>
+          <h3 id="excludeTitle">选择要排除的文件夹</h3>
+          <p class="folder-path" id="excludeCurrent"></p>
+        </div>
+        <button type="button" class="ghost preview-close" id="excludeClose" aria-label="关闭" title="关闭">×</button>
+      </div>
+      <div class="exclude-rules" id="excludeRules"></div>
+      <div class="folder-toolbar">
+        <button type="button" class="ghost compact" id="excludeUp">上一级</button>
+        <button type="button" class="ghost compact" id="excludeRoot">收件箱根目录</button>
+        <span class="muted" id="excludeStatus"></span>
+      </div>
+      <div class="folder-list" id="excludeList"></div>
+      <p class="exclude-hint">勾选子文件夹即排除该文件夹及其所有子目录（点击文件夹名可进入下一级）；修改会立即生效并保存。</p>
+      <div class="confirm-actions">
+        <button type="button" class="primary" id="excludeDone">完成</button>
       </div>
     </div>
   </div>

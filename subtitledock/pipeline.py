@@ -19,7 +19,8 @@ from urllib.parse import urlparse
 from . import bandwidth
 from .asr import transcribe_audio
 from .config import Settings
-from .errors import JobCancelled, JobRestart, PipelineError, ReplaceFallback
+from . import skipzh
+from .errors import JobCancelled, JobRestart, PipelineError, ReplaceFallback, SourceLanguageSkipped
 from .files import safe_output_stem
 from .languages import base_language
 from .simplified import to_simplified
@@ -610,6 +611,13 @@ def run_pipeline(
             except OSError:
                 pass
     reused_transcript = transcript is not None
+    if (
+        reused_transcript
+        and transcript is not None
+        and params.source_lang == "auto"
+        and skipzh.should_skip(transcript.language, transcript.language_probability)
+    ):
+        raise SourceLanguageSkipped(transcript.language, transcript.language_probability)
 
     if not reused_transcript:
         emit(Stage.PROBING, 1.0)

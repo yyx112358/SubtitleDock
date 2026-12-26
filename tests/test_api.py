@@ -2115,3 +2115,58 @@ def test_bandwidth_limit_api_is_runtime_adjustable_and_persisted(settings):
             "enabled": True,
         }
         assert client.get("/api/system").json()["bandwidth_limit_mbps"] == 120.5
+
+
+def test_inbox_dirs_lists_subfolders_with_exclusion_state(settings):
+    settings.ensure_dirs()
+    inbox = settings.inbox_dir
+    (inbox / "tv" / "done").mkdir(parents=True)
+    (inbox / "keep").mkdir()
+    (inbox / "backup").mkdir()
+    (inbox / ".hidden").mkdir()
+    with _client(settings) as client:
+        assert client.post("/api/exclude", json={"folders": ["backup"]}).status_code == 200
+        data = client.get("/api/inbox/dirs").json()
+        assert data["path"] == ""
+        assert data["parent"] is None
+        assert data["folders"] == ["backup"]
+        by_name = {item["name"]: item for item in data["dirs"]}
+        assert sorted(by_name) == ["backup", "keep", "tv"]
+        assert by_name["backup"] == {
+            "name": "backup",
+            "path": "backup",
+            "excluded": True,
+            "direct": True,
+            "rule": "backup",
+        }
+        assert by_name["keep"]["excluded"] is False
+        assert by_name["keep"]["direct"] is False
+        child = client.get("/api/inbox/dirs?path=tv").json()
+        assert child["path"] == "tv"
+        assert child["parent"] == ""
+        assert child["dirs"][0]["path"] == "tv/done"
+        # A parent rule marks children as covered but not directly excluded.
+        assert client.post("/api/exclude", json={"folders": ["tv"]}).status_code == 200
+        covered = client.get("/api/inbox/dirs?path=tv").json()["dirs"][0]
+        assert covered["excluded"] is True
+        assert covered["direct"] is False
+        assert covered["rule"] == "tv"
+        assert client.get("/api/inbox/dirs?path=../x").status_code == 400
+        assert client.get("/api/inbox/dirs?path=missing").status_code == 404
+
+
+def test_skip_chinese_source_api_is_persisted(settings):
+    settings.ensure_dirs()
+    with _client(settings) as client:
+        assert client.get("/api/skip-zh").json() == {"enabled": False}
+        assert client.get("/api/system").json()["skip_chinese_source"] is False
+        saved = client.post("/api/skip-zh", json={"enabled": True})
+        assert saved.status_code == 200
+        assert saved.json() == {"enabled": True}
+        assert client.get("/api/system").json()["skip_chinese_source"] is True
+    # A new app instance (simulating a restart) restores the saved setting.
+    with _client(settings) as client:
+        assert client.get("/api/skip-zh").json() == {"enabled": True}
+        cleared = client.post("/api/skip-zh", json={"enabled": False})
+        assert cleared.json() == {"enabled": False}
+        assert client.get("/api/system").json()["skip_chinese_source"] is False

@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Callable
 
 from .config import Settings
-from .errors import JobCancelled, PipelineError
+from . import skipzh
+from .errors import JobCancelled, PipelineError, SourceLanguageSkipped
 from .languages import base_language
 from .simplified import to_simplified
 from .types import Segment, Transcript, Word
@@ -82,6 +83,11 @@ def device_info(settings: Settings) -> dict:
         "compute_type": compute_type,
         "cuda_device_count": cuda_count,
     }
+
+
+def _maybe_skip_source(language: str | None, probability: float | None) -> None:
+    if skipzh.should_skip(language, probability):
+        raise SourceLanguageSkipped(str(language), float(probability or 0.0))
 
 
 def _vad_parameters(settings: Settings) -> dict:
@@ -308,6 +314,8 @@ def _transcribe_audio_locked(
                 )
                 detected_language = None
                 detected_probability = None
+    if language is None and detected_language is not None:
+        _maybe_skip_source(detected_language, detected_probability)
 
     options: dict = {
         "language": detected_language,
@@ -386,6 +394,10 @@ def _transcribe_audio_locked(
         if detected_probability is not None
         else float(getattr(info, "language_probability", 0.0) or 0.0)
     )
+    if language is None and detected_language is None:
+        # Language detection above failed and Whisper auto-detected inside
+        # transcribe(); still honour the skip option before decoding segments.
+        _maybe_skip_source(resolved_language, resolved_probability)
     transcript = Transcript(
         language=resolved_language,
         language_probability=resolved_probability,

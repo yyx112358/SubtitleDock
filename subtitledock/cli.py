@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import __version__
 from .asr import device_info, download_model_weights
-from . import bandwidth
+from . import bandwidth, skipzh
 from .config import Settings
 from .errors import JobCancelled
 from .files import safe_output_stem
@@ -312,6 +312,9 @@ def main(argv: list[str] | None = None) -> int:
     _configure_logging(settings)
     bandwidth.configure(
         bandwidth.load_limit(settings.data_dir, settings.nas_bandwidth_limit_mbps)
+    )
+    skipzh.configure(
+        skipzh.load_enabled(settings.data_dir, settings.asr_skip_chinese_source)
     )
 
     try:

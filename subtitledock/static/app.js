@@ -147,6 +147,10 @@ let pauseBusy = false;
 let bwActive = true;
 let bwLastLimit = 400;
 let excludeFolders = [];
+let excludeBusy = false;
+let excludeBrowser = { path: "", parent: null };
+let skipChineseSource = false;
+let skipChineseBusy = false;
 let inboxLoading = false;
 let inboxReloadPending = false;
 let inboxGeneration = 0;
@@ -1179,6 +1183,7 @@ async function submitBatch(button) {
       (excludeFolders.length
         ? `已排除文件夹：${excludeFolders.join("、")}（不会扫描）；`
         : "") +
+      (skipChineseSource ? "已开启“跳过中文原声”：检测到原声为中文的任务会自动跳过；" : "") +
       (skipProcessed
         ? "已成功处理且文件未变化的视频会自动跳过；"
         : "已取消“跳过已处理”，将强制重新处理已有记录的视频；") +
@@ -2628,45 +2633,210 @@ function toggleBandwidthLimit() {
   }
 }
 
-function parseExcludeInput(value) {
-  const seen = new Set();
-  const folders = [];
-  String(value || "")
-    .split(/[\n,;，；]+/)
-    .forEach((part) => {
-      const entry = part.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-      if (!entry) return;
-      const key = entry.toLowerCase();
-      if (seen.has(key)) return;
-      seen.add(key);
-      folders.push(entry);
-    });
-  return folders;
+function renderExcludeSummary() {
+  const summary = $("#excludeSummary");
+  if (!summary) return;
+  if (excludeFolders.length === 0) {
+    summary.textContent = "未排除任何文件夹";
+    summary.title = "点击打开文件夹选择窗口";
+    summary.classList.add("empty");
+  } else {
+    summary.textContent = `已排除 ${excludeFolders.length} 个：${excludeFolders.join("、")}`;
+    summary.title = `已排除：${excludeFolders.join("、")}（扫描时跳过）。点击修改`;
+    summary.classList.remove("empty");
+  }
 }
 
-async function saveExcludeFolders(input) {
-  if (!input || input.dataset.saving === "1") return;
-  const folders = parseExcludeInput(input.value);
-  input.dataset.saving = "1";
-  input.disabled = true;
+function renderExcludeRules() {
+  const box = $("#excludeRules");
+  if (!box) return;
+  box.replaceChildren();
+  if (excludeFolders.length === 0) {
+    box.append(el("span", "exclude-rules-empty", "尚未排除任何文件夹"));
+    return;
+  }
+  for (const entry of excludeFolders) {
+    const tag = el("span", "exclude-tag");
+    const label = el("span", "", entry);
+    label.title = entry.includes("/")
+      ? `排除收件箱内的 ${entry} 及其子目录`
+      : `排除任意层级的同名文件夹 ${entry}`;
+    const remove = el("button", "");
+    remove.type = "button";
+    remove.textContent = "×";
+    remove.title = `移除排除项 ${entry}`;
+    remove.setAttribute("aria-label", `移除排除项 ${entry}`);
+    remove.addEventListener("click", () =>
+      updateExcludeFolders(
+        (list) => list.filter((item) => item.toLowerCase() !== entry.toLowerCase()),
+        `已移除排除项：${entry}`
+      )
+    );
+    tag.append(label, remove);
+    box.append(tag);
+  }
+}
+
+async function updateExcludeFolders(mutate, successMessage) {
+  if (excludeBusy) return false;
+  excludeBusy = true;
+  const status = $("#excludeStatus");
+  if (status) status.textContent = "保存中…";
   try {
     const data = await apiFetch("/api/exclude", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ folders }),
+      body: JSON.stringify({ folders: mutate(excludeFolders.slice()) }),
     });
     excludeFolders = Array.isArray(data.folders) ? data.folders.slice() : [];
-    input.value = excludeFolders.join(", ");
+    renderExcludeSummary();
+    renderExcludeRules();
+    if (successMessage) showToast(successMessage, "success");
+    return true;
+  } catch (err) {
+    showToast(err.message);
+    return false;
+  } finally {
+    excludeBusy = false;
+    if (status) status.textContent = "";
+  }
+}
+
+async function toggleExcludeFolder(entry, wasExcluded, checkbox) {
+  if (checkbox) checkbox.disabled = true;
+  const ok = wasExcluded
+    ? await updateExcludeFolders(
+        (list) => list.filter((item) => item.toLowerCase() !== entry.toLowerCase()),
+        `已取消排除：${entry}`
+      )
+    : await updateExcludeFolders(
+        (list) =>
+          list.some((item) => item.toLowerCase() === entry.toLowerCase())
+            ? list
+            : [...list, entry],
+        `已排除：${entry}`
+      );
+  if (ok) {
+    await loadExcludeDirs(excludeBrowser.path);
+  } else if (checkbox) {
+    checkbox.checked = wasExcluded;
+    checkbox.disabled = false;
+  }
+}
+
+async function loadExcludeDirs(path) {
+  const list = $("#excludeList");
+  const status = $("#excludeStatus");
+  const current = $("#excludeCurrent");
+  const up = $("#excludeUp");
+  if (status) status.textContent = "加载中…";
+  if (list) list.replaceChildren(el("div", "folder-empty", "正在读取文件夹…"));
+  try {
+    const data = await apiFetch(`/api/inbox/dirs?path=${encodeURIComponent(path || "")}`);
+    excludeBrowser.path = data.path || "";
+    excludeBrowser.parent = data.parent ?? null;
+    if (Array.isArray(data.folders)) excludeFolders = data.folders.slice();
+    renderExcludeSummary();
+    renderExcludeRules();
+    const rootLabel =
+      nasInfo && nasInfo.required && (nasInfo.share_root || nasInfo.unc)
+        ? nasInfo.share_root || nasInfo.unc
+        : "收件箱";
+    if (current) current.textContent = data.path ? `${rootLabel}/${data.path}` : `${rootLabel}/`;
+    if (up) up.disabled = data.parent === null || data.parent === undefined;
+    if (status) status.textContent = "";
+    if (!list) return;
+    list.replaceChildren();
+    if (!data.dirs || data.dirs.length === 0) {
+      list.append(el("div", "folder-empty", "此文件夹下没有子文件夹。"));
+      return;
+    }
+    for (const dir of data.dirs) {
+      const row = el("div", "exclude-row");
+      const nav = el("button", "folder-nav");
+      nav.type = "button";
+      nav.title = `进入 ${dir.path}`;
+      nav.append(el("span", "folder-icon", "📁"), el("span", "", dir.name));
+      nav.addEventListener("click", () => loadExcludeDirs(dir.path));
+      const label = el("label", "exclude-check");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = Boolean(dir.excluded);
+      if (dir.direct) {
+        checkbox.title = `取消勾选可移除排除项 ${dir.path}`;
+        checkbox.addEventListener("change", () =>
+          toggleExcludeFolder(dir.path, !checkbox.checked, checkbox)
+        );
+      } else if (dir.excluded) {
+        checkbox.disabled = true;
+        label.classList.add("disabled");
+        label.title = `该文件夹已被排除项 “${dir.rule || ""}” 覆盖；可在上方标签中移除对应排除项`;
+      } else {
+        checkbox.title = `勾选排除 ${dir.path} 及其所有子目录`;
+        checkbox.addEventListener("change", () =>
+          toggleExcludeFolder(dir.path, false, checkbox)
+        );
+      }
+      label.append(checkbox, el("span", "", "排除"));
+      row.append(nav, label);
+      list.append(row);
+    }
+  } catch (err) {
+    if (status) status.textContent = "";
+    if (path) {
+      await loadExcludeDirs("");
+      return;
+    }
+    if (list) {
+      list.replaceChildren(el("div", "folder-empty", `无法读取文件夹：${err.message}`));
+    }
+  }
+}
+
+async function openExcludePicker() {
+  const overlay = $("#excludeOverlay");
+  if (!overlay) return;
+  overlay.classList.remove("hidden");
+  renderExcludeRules();
+  await loadExcludeDirs("");
+}
+
+function closeExcludePicker() {
+  const overlay = $("#excludeOverlay");
+  if (overlay) overlay.classList.add("hidden");
+  renderExcludeSummary();
+}
+
+function renderSkipChineseUI(enabled) {
+  skipChineseSource = Boolean(enabled);
+  const box = $("#skipChineseSource");
+  if (box) box.checked = skipChineseSource;
+}
+
+async function toggleSkipChineseSource(input) {
+  if (!input || skipChineseBusy) return;
+  const next = Boolean(input.checked);
+  const prev = skipChineseSource;
+  skipChineseBusy = true;
+  input.disabled = true;
+  try {
+    const data = await apiFetch("/api/skip-zh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: next }),
+    });
+    renderSkipChineseUI(Boolean(data && data.enabled));
     showToast(
-      excludeFolders.length
-        ? `已排除 ${excludeFolders.length} 个文件夹：${excludeFolders.join("、")}`
-        : "已清空排除文件夹",
+      skipChineseSource
+        ? "已开启：检测到原声为中文时自动跳过"
+        : "已关闭：不再自动跳过中文原声",
       "success"
     );
   } catch (err) {
+    renderSkipChineseUI(prev);
     showToast(err.message);
   } finally {
-    delete input.dataset.saving;
+    skipChineseBusy = false;
     input.disabled = false;
   }
 }
@@ -3494,16 +3664,26 @@ function renderSysMonitor(data) {
   ) {
     renderBandwidthUI(data.bandwidth_limit_mbps);
   }
-  const excludeInput = $("#excludeInput");
-  if (excludeInput && data && Array.isArray(data.exclude_folders)) {
-    excludeFolders = data.exclude_folders.slice();
-    if (
-      excludeInput.dataset.saving !== "1" &&
-      document.activeElement !== excludeInput
-    ) {
-      const next = excludeFolders.join(", ");
-      if (excludeInput.value !== next) excludeInput.value = next;
+  if (data && Array.isArray(data.exclude_folders) && !excludeBusy) {
+    const changed = data.exclude_folders.join("\n") !== excludeFolders.join("\n");
+    if (changed) {
+      excludeFolders = data.exclude_folders.slice();
+      renderExcludeSummary();
+      const overlay = $("#excludeOverlay");
+      if (overlay && !overlay.classList.contains("hidden")) {
+        renderExcludeRules();
+        loadExcludeDirs(excludeBrowser.path);
+      }
     }
+  }
+  const skipChineseBox = $("#skipChineseSource");
+  if (
+    skipChineseBox &&
+    data &&
+    typeof data.skip_chinese_source === "boolean" &&
+    !skipChineseBusy
+  ) {
+    renderSkipChineseUI(data.skip_chinese_source);
   }
   const cpuPercent = sysMonitorNumber(data && data.cpu ? data.cpu.percent : null);
   updateSysRow("#sysCpuFill", "#sysCpuValue", cpuPercent, "--%");
@@ -3661,15 +3841,33 @@ async function init() {
       }
     });
   }
-  const excludeInput = $("#excludeInput");
-  if (excludeInput) {
-    excludeInput.addEventListener("change", () => saveExcludeFolders(excludeInput));
-    excludeInput.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        excludeInput.blur();
-      }
+  const excludePick = $("#excludePickBtn");
+  if (excludePick) excludePick.addEventListener("click", openExcludePicker);
+  const excludeSummary = $("#excludeSummary");
+  if (excludeSummary) {
+    excludeSummary.addEventListener("click", openExcludePicker);
+    renderExcludeSummary();
+  }
+  $("#excludeClose")?.addEventListener("click", closeExcludePicker);
+  $("#excludeDone")?.addEventListener("click", closeExcludePicker);
+  const excludeUp = $("#excludeUp");
+  if (excludeUp) {
+    excludeUp.addEventListener("click", () => {
+      if (excludeBrowser.parent === null || excludeBrowser.parent === undefined) return;
+      loadExcludeDirs(excludeBrowser.parent);
     });
+  }
+  const excludeRoot = $("#excludeRoot");
+  if (excludeRoot) excludeRoot.addEventListener("click", () => loadExcludeDirs(""));
+  const excludeOverlay = $("#excludeOverlay");
+  if (excludeOverlay) {
+    excludeOverlay.addEventListener("click", (event) => {
+      if (event.target === excludeOverlay) closeExcludePicker();
+    });
+  }
+  const skipChinese = $("#skipChineseSource");
+  if (skipChinese) {
+    skipChinese.addEventListener("change", () => toggleSkipChineseSource(skipChinese));
   }
   $("#retryFailedBtn").addEventListener("click", (event) => retryFailedJobs(event.currentTarget));
   $("#clearFailedBtn").addEventListener("click", (event) => clearFailedJobs(event.currentTarget));
@@ -3695,6 +3893,11 @@ async function init() {
     const folder = $("#nasFolderOverlay");
     if (folder && !folder.classList.contains("hidden")) {
       closeNasFolderPicker();
+      return;
+    }
+    const excludeOverlay = $("#excludeOverlay");
+    if (excludeOverlay && !excludeOverlay.classList.contains("hidden")) {
+      closeExcludePicker();
       return;
     }
     const edit = $("#editJobOverlay");

@@ -110,6 +110,10 @@ class Settings(BaseSettings):
     asr_initial_prompt: str = ""
     # Normalise Chinese ASR output to Simplified characters (OpenCC t2s).
     asr_zh_simplified: bool = True
+    # Skip jobs whose detected source audio is Chinese (only when the source
+    # language is auto-detected). The web UI can override and persist this at
+    # runtime in data/skip_chinese_source.txt, which takes precedence.
+    asr_skip_chinese_source: bool = False
     asr_cpu_threads: int = Field(default=0, ge=0)
     # Advanced decoding options (faster-whisper defaults). Exposed as optional
     # per-job overrides in the collapsed "advanced" section of the web form.

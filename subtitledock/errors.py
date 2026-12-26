@@ -21,6 +21,18 @@ class JobRestart(JobCancelled):
     """
 
 
+class SourceLanguageSkipped(SubtitleDockError):
+    """Raised when the detected source language matches the auto-skip option."""
+
+    def __init__(self, language: str, probability: float = 0.0) -> None:
+        self.language = str(language or "")
+        self.probability = float(probability or 0.0)
+        confidence = (
+            f"（置信度 {self.probability * 100:.0f}%）" if self.probability > 0 else ""
+        )
+        super().__init__(f"检测到原声为中文{confidence}，已按“跳过中文原声”设置自动跳过。")
+
+
 class JobActiveError(SubtitleDockError):
     """Raised when an operation is refused because a job is still active."""
 
