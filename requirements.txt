@@ -10,3 +10,4 @@ huggingface-hub==2.7.0
 onnxruntime==1.32.0
 av==19.1.0
 python-dotenv==1.2.4
+opencc-python-reimplemented==0.1.7

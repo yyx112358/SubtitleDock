@@ -456,3 +456,7 @@ def test_batched_asr_falls_back_to_sequential_before_segments(settings, monkeypa
     assert "falling back to sequential decoding" in caplog.text
     assert model.transcribe_options[0]["vad_filter"] is True
     assert transcript.segments[0].text == "こんにちは"
+def test_zh_simplified_flag_default_on():
+    from subtitledock.config import Settings
+
+    assert Settings().asr_zh_simplified is True

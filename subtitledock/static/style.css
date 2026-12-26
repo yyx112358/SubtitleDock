@@ -2010,6 +2010,21 @@ body.nas-locked { overflow: hidden; }
   cursor: not-allowed;
 }
 
+.inbox-settings {
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  margin: 8px 0 2px;
+}
+
+.inbox-settings .exclude-dirs {
+  flex: 1 1 340px;
+  margin: 0;
+}
+
+.inbox-settings .bw-limit { flex: 0 0 auto; }
+
 .exclude-dirs {
   display: flex;
   align-items: center;

@@ -108,6 +108,8 @@ class Settings(BaseSettings):
     # spoken language (for example Japanese videos being detected as English).
     asr_language_detection_vad: bool = True
     asr_initial_prompt: str = ""
+    # Normalise Chinese ASR output to Simplified characters (OpenCC t2s).
+    asr_zh_simplified: bool = True
     asr_cpu_threads: int = Field(default=0, ge=0)
     # Advanced decoding options (faster-whisper defaults). Exposed as optional
     # per-job overrides in the collapsed "advanced" section of the web form.

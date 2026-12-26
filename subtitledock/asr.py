@@ -18,6 +18,8 @@ from typing import Callable
 
 from .config import Settings
 from .errors import JobCancelled, PipelineError
+from .languages import base_language
+from .simplified import to_simplified
 from .types import Segment, Transcript, Word
 
 logger = logging.getLogger(__name__)
@@ -434,6 +436,10 @@ def _transcribe_audio_locked(
             active_batch_size,
             model_name,
         )
+    simplify_zh = bool(settings.asr_zh_simplified) and (
+        base_language(resolved_language) == "zh"
+    )
+
     try:
         while True:
             try:
@@ -442,6 +448,8 @@ def _transcribe_audio_locked(
                     text = (segment.text or "").strip()
                     if not text:
                         continue
+                    if simplify_zh:
+                        text = to_simplified(text)
                     start = float(segment.start) + audio_offset
                     end = float(segment.end) + audio_offset
                     if transcript.segments and end <= transcript.segments[-1].end + 0.05:
@@ -450,11 +458,14 @@ def _transcribe_audio_locked(
                     for word in segment.words or []:
                         if word is None or not word.word:
                             continue
+                        word_text = str(word.word)
+                        if simplify_zh:
+                            word_text = to_simplified(word_text)
                         words.append(
                             Word(
                                 start=float(word.start) + audio_offset,
                                 end=float(word.end) + audio_offset,
-                                word=str(word.word),
+                                word=word_text,
                             )
                         )
                     new_segment = Segment(start=start, end=end, text=text, words=words)
