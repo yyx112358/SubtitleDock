@@ -1615,13 +1615,64 @@ def test_pause_is_idempotent_and_resume_releases_checkpoint(settings, tmp_path):
     manager.start()
     try:
         assert manager.is_paused is False
+        assert manager.paused_at is None
         assert manager.pause() is True
+        pause_started = manager.paused_at
+        assert pause_started is not None
         assert manager.pause() is False
         assert manager.is_paused is True
+        assert manager.paused_at == pause_started
         assert manager.resume() is True
         assert manager.resume() is False
         assert manager.is_paused is False
+        assert manager.paused_at is None
     finally:
+        manager.shutdown()
+
+
+def test_pause_while_waiting_for_stage_does_not_double_count_wait(settings, tmp_path):
+    """Pausing while a job already reports waiting_for must not count the
+    frozen interval twice: once in wait_while_paused and again when the wait
+    is settled from wait_started_at."""
+    settings.ensure_dirs()
+    settings.max_concurrent_jobs = 1
+    started = threading.Event()
+    release = threading.Event()
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        report(Stage.MUXING, 50.0, waiting_for=Stage.MUXING.value)
+        started.set()
+        while not release.is_set():
+            check_cancel()
+            time.sleep(0.01)
+        report(Stage.MUXING, 55.0, waiting_for="")
+        raise PipelineError("done")
+
+    manager = JobManager(settings, runner=runner)
+    manager.start()
+    try:
+        source = tmp_path / "video.mp4"
+        source.write_bytes(b"x")
+        record = manager.submit(JobParams(), source, "video.mp4")
+        assert started.wait(3.0)
+        assert manager.pause() is True
+        time.sleep(1.0)
+        assert manager.resume() is True
+        release.set()
+        job = _wait_for(
+            lambda: (
+                item
+                if (item := manager.store.get(record.id))
+                and item.status == JobStatus.FAILED
+                else None
+            )
+        )
+        # The wait ran ~1.0s in total (pause included). Double counting would
+        # have produced ~2s; a single settlement stays close to ~1s.
+        assert 800 <= job.waited_ms < 1600
+    finally:
+        release.set()
+        manager.resume()
         manager.shutdown()
 
 

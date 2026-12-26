@@ -610,6 +610,7 @@ def create_app(
         """Lightweight CPU/GPU readings for the bottom-right status widget."""
         data = system_monitor.sample()
         data["paused"] = manager.is_paused
+        data["paused_at"] = manager.paused_at
         return data
 
     @app.get("/api/health")
@@ -1021,12 +1022,20 @@ def create_app(
     @app.post("/api/pause")
     def pause_jobs() -> dict:
         changed = manager.pause()
-        return {"paused": manager.is_paused, "changed": changed}
+        return {
+            "paused": manager.is_paused,
+            "changed": changed,
+            "paused_at": manager.paused_at,
+        }
 
     @app.post("/api/resume")
     def resume_jobs() -> dict:
         changed = manager.resume()
-        return {"paused": manager.is_paused, "changed": changed}
+        return {
+            "paused": manager.is_paused,
+            "changed": changed,
+            "paused_at": manager.paused_at,
+        }
 
     @app.get("/api/jobs/{job_id}", response_model=JobOut)
     def get_job(job_id: str) -> JobOut:

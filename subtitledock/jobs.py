@@ -900,6 +900,8 @@ class JobManager:
         # job freezes at its next stage checkpoint instead of being canceled.
         self._run_gate = threading.Event()
         self._run_gate.set()
+        # UTC ISO timestamp when the current pause began (None while running).
+        self._paused_at: str | None = None
         self._threads: list[threading.Thread] = []
         self._started = False
         # Set by the web app to NasMounter.inbox_path so jobs recorded under an
@@ -919,6 +921,7 @@ class JobManager:
         with self._state_lock:
             if not self._run_gate.is_set():
                 return False
+            self._paused_at = utc_now_iso_ms()
             self._run_gate.clear()
             logger.info("Job processing paused by request")
             return True
@@ -928,6 +931,7 @@ class JobManager:
         with self._state_lock:
             if self._run_gate.is_set():
                 return False
+            self._paused_at = None
             self._run_gate.set()
             logger.info("Job processing resumed by request")
             return True
@@ -936,11 +940,17 @@ class JobManager:
     def is_paused(self) -> bool:
         return not self._run_gate.is_set()
 
+    @property
+    def paused_at(self) -> str | None:
+        """UTC ISO start of the current pause, or None when not paused."""
+        return self._paused_at
+
     def start(self) -> None:
         with self._state_lock:
             if self._started:
                 return
             self._run_gate.set()
+            self._paused_at = None
             self.store.initialize()
             migrated_vad = self.store.migrate_legacy_vad_defaults()
             if migrated_vad:
@@ -983,6 +993,7 @@ class JobManager:
             # Release any worker blocked on the pause gate so it can observe
             # _stop and exit instead of waiting out the join timeout.
             self._run_gate.set()
+            self._paused_at = None
             self._started = False
             threads = list(self._threads)
             self._threads = []
@@ -2027,7 +2038,10 @@ class JobManager:
                 if self._stop.is_set():
                     raise JobCancelled()
             frozen_ms = int((time.monotonic() - pause_started) * 1000)
-            if frozen_ms > 0:
+            # When the job was already waiting for another job's stage lock,
+            # settling ``wait_started_at`` later already covers this interval;
+            # adding it here as well would count the pause twice.
+            if frozen_ms > 0 and waiting_now is None:
                 waited_ms += frozen_ms
                 stage_waited_ms += frozen_ms
 

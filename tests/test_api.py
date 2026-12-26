@@ -2010,20 +2010,32 @@ def test_pause_resume_endpoints(settings):
 
         first = client.post("/api/pause")
         assert first.status_code == 200
-        assert first.json() == {"paused": True, "changed": True}
-        assert client.get("/api/system").json()["paused"] is True
+        first_body = first.json()
+        assert first_body["paused"] is True
+        assert first_body["changed"] is True
+        assert first_body["paused_at"]
+        system = client.get("/api/system").json()
+        assert system["paused"] is True
+        assert system["paused_at"] == first_body["paused_at"]
 
-        # Pausing again is idempotent.
+        # Pausing again is idempotent and keeps the original pause start.
         again = client.post("/api/pause").json()
-        assert again == {"paused": True, "changed": False}
+        assert again == {
+            "paused": True,
+            "changed": False,
+            "paused_at": first_body["paused_at"],
+        }
 
         resume = client.post("/api/resume")
         assert resume.status_code == 200
-        assert resume.json() == {"paused": False, "changed": True}
-        assert client.get("/api/system").json()["paused"] is False
+        assert resume.json() == {"paused": False, "changed": True, "paused_at": None}
+        system = client.get("/api/system").json()
+        assert system["paused"] is False
+        assert system["paused_at"] is None
 
         # Resuming again is idempotent.
         assert client.post("/api/resume").json() == {
             "paused": False,
             "changed": False,
+            "paused_at": None,
         }

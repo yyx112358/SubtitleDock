@@ -142,6 +142,7 @@ let jobRefreshPending = false;
 let jobStatusFilter = "all";
 let jobSearchQuery = "";
 let queuePaused = false;
+let queuePausedAt = null;
 let pauseBusy = false;
 let inboxLoading = false;
 let inboxReloadPending = false;
@@ -309,15 +310,38 @@ function updateTimerNode(node, now) {
   node.textContent = Number.isNaN(value) ? "—" : formatDuration(value);
 }
 
+function effectivePauseStart(waitStartIso) {
+  const waitIso = waitStartIso || "";
+  const pausedIso = queuePaused ? queuePausedAt : null;
+  if (!waitIso) return pausedIso || "";
+  if (!pausedIso) return waitIso;
+  const waitMs = Date.parse(waitIso);
+  const pausedMs = Date.parse(pausedIso);
+  if (Number.isNaN(waitMs)) return pausedIso;
+  if (Number.isNaN(pausedMs)) return waitIso;
+  return pausedMs < waitMs ? pausedIso : waitIso;
+}
+
+function refreshTimerPauseStarts() {
+  document.querySelectorAll(".timer[data-wait-start]").forEach((node) => {
+    const pauseStart = effectivePauseStart(node.dataset.waitStart);
+    if (pauseStart) node.dataset.pauseStart = pauseStart;
+    else delete node.dataset.pauseStart;
+    updateTimerNode(node, Date.now());
+  });
+}
+
 function makeTimer(startIso, endIso, options = {}) {
   const span = el("span", "metric-value timer");
   if (options.role) span.dataset.role = options.role;
+  const waitStart = options.waitStartIso || "";
+  span.dataset.waitStart = waitStart;
   setTimerData(
     span,
     startIso,
     endIso || "",
     options.pausedMs || 0,
-    options.pauseStartIso || ""
+    effectivePauseStart(waitStart)
   );
   updateTimerNode(span, Date.now());
   return span;
@@ -2020,7 +2044,7 @@ function renderJob(job, queueRank) {
       elapsedLabel,
       makeTimer(job.started_at, endIso, {
         pausedMs: job.waited_ms,
-        pauseStartIso: isRunning ? job.wait_started_at || "" : "",
+        waitStartIso: isRunning ? job.wait_started_at || "" : "",
         role: "elapsed-timer",
       })
     );
@@ -2038,7 +2062,7 @@ function renderJob(job, queueRank) {
       stageLabel,
       makeTimer(job.stage_started_at, "", {
         pausedMs: job.stage_waited_ms,
-        pauseStartIso: job.wait_started_at || "",
+        waitStartIso: job.wait_started_at || "",
         role: "stage-timer",
       })
     );
@@ -2473,19 +2497,25 @@ async function stopAllJobs(button) {
   }
 }
 
-function applyPauseState(paused) {
-  queuePaused = Boolean(paused);
+function applyPauseState(paused, pausedAt) {
+  const nextPaused = Boolean(paused);
+  const nextPausedAt = nextPaused ? pausedAt || queuePausedAt || null : null;
+  const changed = nextPaused !== queuePaused || nextPausedAt !== queuePausedAt;
+  queuePaused = nextPaused;
+  queuePausedAt = nextPausedAt;
   const btn = $("#pauseBtn");
-  if (!btn) return;
-  if (queuePaused) {
-    btn.textContent = "恢复队列";
-    btn.classList.add("paused-on");
-    btn.title = "任务处理已暂停：正在运行的任务已挂起，点击恢复继续";
-  } else {
-    btn.textContent = "暂停队列";
-    btn.classList.remove("paused-on");
-    btn.title = "暂停任务处理：正在运行的任务会在当前阶段挂起，可随时恢复";
+  if (btn) {
+    if (queuePaused) {
+      btn.textContent = "恢复队列";
+      btn.classList.add("paused-on");
+      btn.title = "任务处理已暂停：正在运行的任务已挂起，点击恢复继续";
+    } else {
+      btn.textContent = "暂停队列";
+      btn.classList.remove("paused-on");
+      btn.title = "暂停任务处理：正在运行的任务会在当前阶段挂起，可随时恢复";
+    }
   }
+  if (changed) refreshTimerPauseStarts();
 }
 
 async function togglePause(button) {
@@ -2497,7 +2527,7 @@ async function togglePause(button) {
   button.textContent = target === "pause" ? "暂停中…" : "恢复中…";
   try {
     const data = await apiFetch(`/api/${target}`, { method: "POST" });
-    applyPauseState(data && data.paused);
+    applyPauseState(data && data.paused, data && data.paused_at);
     showToast(
       queuePaused ? "已暂停任务处理，运行中的任务将挂起" : "已恢复任务处理",
       "success"
@@ -2507,7 +2537,7 @@ async function togglePause(button) {
   } finally {
     pauseBusy = false;
     button.disabled = false;
-    applyPauseState(queuePaused);
+    applyPauseState(queuePaused, queuePausedAt);
     await refreshJobs();
   }
 }
@@ -3323,7 +3353,7 @@ function drawSysChart() {
 
 function renderSysMonitor(data) {
   if (!pauseBusy && data && typeof data.paused === "boolean") {
-    applyPauseState(data.paused);
+    applyPauseState(data.paused, data.paused_at || null);
   }
   const cpuPercent = sysMonitorNumber(data && data.cpu ? data.cpu.percent : null);
   updateSysRow("#sysCpuFill", "#sysCpuValue", cpuPercent, "--%");
