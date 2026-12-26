@@ -7,8 +7,10 @@ That is enough to stop a few parallel jobs from saturating a gigabit LAN.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
+from pathlib import Path
 from typing import Callable
 
 _lock = threading.Lock()
@@ -46,3 +48,32 @@ def throttle(nbytes: int, cancel_check: Callable[[], None] | None = None) -> Non
             cancel_check()
         time.sleep(min(delay, 0.2))
         delay = start - time.monotonic()
+
+
+def current_limit_mbps() -> float:
+    with _lock:
+        return _bytes_per_second * 8.0 / 1_000_000.0
+
+
+_LIMIT_FILE = "bandwidth_limit_mbps.txt"
+
+
+def load_limit(data_dir: str | Path, default_mbps: float) -> float:
+    """Read the persisted runtime limit, falling back to the env default."""
+    try:
+        raw = (Path(data_dir) / _LIMIT_FILE).read_text(encoding="utf-8").strip()
+        value = float(raw)
+    except (OSError, ValueError):
+        value = -1.0
+    if 0.0 <= value <= 10000.0:
+        return value
+    return max(0.0, float(default_mbps or 0.0))
+
+
+def save_limit(data_dir: str | Path, limit_mbps: float) -> None:
+    directory = Path(data_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / _LIMIT_FILE
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(f"{float(limit_mbps):g}\n", encoding="utf-8")
+    os.replace(tmp, path)

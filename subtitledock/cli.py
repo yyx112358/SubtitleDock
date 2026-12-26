@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import __version__
 from .asr import device_info, download_model_weights
+from . import bandwidth
 from .config import Settings
 from .errors import JobCancelled
 from .files import safe_output_stem
@@ -309,6 +310,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"配置错误：{exc}")
         return 2
     _configure_logging(settings)
+    bandwidth.configure(
+        bandwidth.load_limit(settings.data_dir, settings.nas_bandwidth_limit_mbps)
+    )
 
     try:
         if args.command == "serve":

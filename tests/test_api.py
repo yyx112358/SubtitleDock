@@ -2039,3 +2039,28 @@ def test_pause_resume_endpoints(settings):
             "changed": False,
             "paused_at": None,
         }
+
+
+def test_bandwidth_limit_api_is_runtime_adjustable_and_persisted(settings):
+    settings.ensure_dirs()
+    with _client(settings) as client:
+        assert client.get("/api/bandwidth").json() == {
+            "limit_mbps": 0.0,
+            "enabled": False,
+        }
+        assert client.get("/api/system").json()["bandwidth_limit_mbps"] == 0.0
+        updated = client.post("/api/bandwidth", json={"limit_mbps": 250})
+        assert updated.status_code == 200
+        assert updated.json() == {"limit_mbps": 250.0, "enabled": True}
+        assert client.get("/api/system").json()["bandwidth_limit_mbps"] == 250.0
+        assert client.post("/api/bandwidth", json={"limit_mbps": -1}).status_code == 422
+        disabled = client.post("/api/bandwidth", json={"limit_mbps": 0})
+        assert disabled.json() == {"limit_mbps": 0.0, "enabled": False}
+        assert client.post("/api/bandwidth", json={"limit_mbps": 120.5}).status_code == 200
+    # A new app instance (simulating a restart) restores the saved runtime limit.
+    with _client(settings) as client:
+        assert client.get("/api/bandwidth").json() == {
+            "limit_mbps": 120.5,
+            "enabled": True,
+        }
+        assert client.get("/api/system").json()["bandwidth_limit_mbps"] == 120.5

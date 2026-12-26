@@ -1187,7 +1187,9 @@ def test_pipeline_bandwidth_limit_caches_source_locally(
     _install_fake_asr(monkeypatch)
     settings.preview_translation = False
     assert settings.cache_source_local is False
-    settings.nas_bandwidth_limit_mbps = 80.0
+    from subtitledock import bandwidth
+
+    bandwidth.configure(80.0)
     nas_dir = tmp_path / "nas-bandwidth"
     nas_dir.mkdir()
     video = nas_dir / "limited.mp4"

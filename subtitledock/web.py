@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
-from . import __version__
+from . import __version__, bandwidth
 from .asr import device_info
 from .config import Settings
 from .errors import JobActiveError
@@ -32,6 +32,7 @@ from .nas import NasError, NasMounter, normalize_subpath
 from .sysmon import SystemMonitor
 from .schemas import (
     ArtifactOut,
+    BandwidthLimitIn,
     BatchRequest,
     BatchResponse,
     InboxDuration,
@@ -183,6 +184,9 @@ def create_app(
     if mounter is None:
         mounter = NasMounter(settings)
     manager.inbox_path_resolver = mounter.inbox_path
+    bandwidth.configure(
+        bandwidth.load_limit(settings.data_dir, settings.nas_bandwidth_limit_mbps)
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -272,6 +276,7 @@ def create_app(
     nas_open_paths = {
         "/api/health",
         "/api/system",
+        "/api/bandwidth",
         "/api/nas/status",
         "/api/nas/mount",
         "/api/nas/forget",
@@ -605,12 +610,28 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"inbox_relative": relative, "mounted": mounter.mounted()}
 
+    @app.get("/api/bandwidth")
+    def get_bandwidth_limit() -> dict:
+        limit = bandwidth.current_limit_mbps()
+        return {"limit_mbps": limit, "enabled": limit > 0}
+
+    @app.post("/api/bandwidth")
+    def set_bandwidth_limit(req: BandwidthLimitIn) -> dict:
+        limit = round(float(req.limit_mbps), 3)
+        bandwidth.configure(limit)
+        try:
+            bandwidth.save_limit(settings.data_dir, limit)
+        except OSError as exc:
+            logger.warning("cannot persist bandwidth limit: %s", exc)
+        return {"limit_mbps": bandwidth.current_limit_mbps(), "enabled": limit > 0}
+
     @app.get("/api/system")
     def system_status() -> dict:
         """Lightweight CPU/GPU readings for the bottom-right status widget."""
         data = system_monitor.sample()
         data["paused"] = manager.is_paused
         data["paused_at"] = manager.paused_at
+        data["bandwidth_limit_mbps"] = bandwidth.current_limit_mbps()
         return data
 
     @app.get("/api/health")

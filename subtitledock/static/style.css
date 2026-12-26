@@ -1910,3 +1910,25 @@ body.nas-locked { overflow: hidden; }
 .sys-monitor.collapsed .sys-pill {
   display: block;
 }
+
+.bw-limit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.bw-limit input {
+  width: 68px;
+  padding: 5px 6px;
+  font-size: 12.5px;
+  text-align: right;
+  color: var(--text);
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.bw-limit input:disabled { opacity: 0.6; }

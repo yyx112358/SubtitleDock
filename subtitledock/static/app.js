@@ -2542,6 +2542,37 @@ async function togglePause(button) {
   }
 }
 
+async function saveBandwidthLimit(input) {
+  if (!input || input.dataset.saving === "1") return;
+  const raw = Number(input.value);
+  if (!Number.isFinite(raw) || raw < 0 || raw > 10000) {
+    showToast("限速需为 0～10000 之间的数字（Mbps），0 表示不限速");
+    return;
+  }
+  const value = Math.round(raw * 10) / 10;
+  input.dataset.saving = "1";
+  input.disabled = true;
+  try {
+    const data = await apiFetch("/api/bandwidth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ limit_mbps: value }),
+    });
+    input.value = String(data.limit_mbps);
+    showToast(
+      data.limit_mbps > 0
+        ? `NAS 限速已设为 ${data.limit_mbps} Mbps`
+        : "已取消 NAS 限速",
+      "success"
+    );
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    delete input.dataset.saving;
+    input.disabled = false;
+  }
+}
+
 async function retryJob(job, button) {
   const originalText = button.textContent;
   button.disabled = true;
@@ -3355,6 +3386,17 @@ function renderSysMonitor(data) {
   if (!pauseBusy && data && typeof data.paused === "boolean") {
     applyPauseState(data.paused, data.paused_at || null);
   }
+  const bwInput = $("#bwLimitInput");
+  if (
+    bwInput &&
+    data &&
+    typeof data.bandwidth_limit_mbps === "number" &&
+    bwInput.dataset.saving !== "1" &&
+    document.activeElement !== bwInput
+  ) {
+    const next = String(Math.round(data.bandwidth_limit_mbps * 10) / 10);
+    if (bwInput.value !== next) bwInput.value = next;
+  }
   const cpuPercent = sysMonitorNumber(data && data.cpu ? data.cpu.percent : null);
   updateSysRow("#sysCpuFill", "#sysCpuValue", cpuPercent, "--%");
   const cpuValue = $("#sysCpuValue");
@@ -3499,6 +3541,16 @@ async function init() {
   $("#batchBtn").addEventListener("click", (event) => submitBatch(event.currentTarget));
   $("#stopAllBtn").addEventListener("click", (event) => stopAllJobs(event.currentTarget));
   $("#pauseBtn").addEventListener("click", (event) => togglePause(event.currentTarget));
+  const bwInput = $("#bwLimitInput");
+  if (bwInput) {
+    bwInput.addEventListener("change", () => saveBandwidthLimit(bwInput));
+    bwInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        bwInput.blur();
+      }
+    });
+  }
   $("#retryFailedBtn").addEventListener("click", (event) => retryFailedJobs(event.currentTarget));
   $("#clearFailedBtn").addEventListener("click", (event) => clearFailedJobs(event.currentTarget));
   $("#clearCanceledBtn").addEventListener("click", (event) => clearCanceledJobs(event.currentTarget));

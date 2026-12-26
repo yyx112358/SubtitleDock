@@ -281,6 +281,11 @@
             <button type="button" class="ghost" id="clearCanceledBtn" title="删除全部已取消任务的记录与临时输出">清空已取消</button>
             <button type="button" class="ghost" id="retryFailedBtn" title="将全部失败任务重新加入队列，并优先复用已完成的语音识别结果">重试失败</button>
             <button type="button" class="ghost" id="clearFailedBtn" title="删除全部失败任务的记录与临时输出">清空失败</button>
+            <label class="bw-limit" title="NAS 总带宽上限（Mbps），0 表示不限速。修改后立即生效并保存，无需重启">
+              <span>NAS 限速</span>
+              <input type="number" id="bwLimitInput" min="0" max="10000" step="50" inputmode="numeric" aria-label="NAS 带宽上限（Mbps）">
+              <span>Mbps</span>
+            </label>
             <button type="button" class="warning compact" id="pauseBtn" title="暂停任务处理：正在运行的任务会在当前阶段挂起，可随时恢复">暂停队列</button>
             <button type="button" class="danger compact" id="stopAllBtn" title="停止所有排队中和运行中的任务">全部停止</button>
           </div>

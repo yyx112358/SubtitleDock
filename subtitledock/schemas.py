@@ -251,3 +251,7 @@ class SkippedFile(BaseModel):
 class BatchResponse(BaseModel):
     jobs: list[JobOut]
     skipped: list[SkippedFile] = Field(default_factory=list)
+
+
+class BandwidthLimitIn(BaseModel):
+    limit_mbps: float = Field(ge=0.0, le=10000.0)

@@ -8,12 +8,20 @@ from pathlib import Path
 import pytest
 
 from subtitledock.config import Settings
+from subtitledock import bandwidth
 
 FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
 requires_ffmpeg = pytest.mark.skipif(
     not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe are not available"
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_bandwidth():
+    bandwidth.configure(0.0)
+    yield
+    bandwidth.configure(0.0)
 
 
 @pytest.fixture

@@ -555,7 +555,6 @@ def run_pipeline(
     work_dir = Path(work_dir)
     output_dir = Path(output_dir)
     warnings: list[str] = []
-    bandwidth.configure(settings.nas_bandwidth_limit_mbps)
 
     def emit(stage: Stage, progress: float, **details: object) -> None:
         report(stage, max(0.0, min(100.0, float(progress))), **details)

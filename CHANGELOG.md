@@ -6,7 +6,7 @@
 
 ### Added
 
-- 新增 NAS 带宽总上限 `NAS_BANDWIDTH_LIMIT_MBPS`（Mbps，默认 `.env` 设为 400，0 表示关闭）：简单的全局节流，开启后源视频先按限速复制到本地再处理，成品写回 NAS 与 SHA-256 回读同样限速，避免多任务跑满千兆 LAN 导致家用网络断线。
+- 新增 NAS 带宽总上限 `NAS_BANDWIDTH_LIMIT_MBPS`（Mbps，默认 `.env` 设为 400，0 表示关闭）：简单的全局节流，开启后源视频先按限速复制到本地再处理，成品写回 NAS 与 SHA-256 回读同样限速，避免多任务跑满千兆 LAN 导致家用网络断线；网页任务区提供“NAS 限速”输入框（0 表示不限速），修改后经 `POST /api/bandwidth` 立即生效并持久化到 `data/bandwidth_limit_mbps.txt`，重启后优先恢复（不再被环境变量覆盖），`GET /api/bandwidth` 与 `GET /api/system` 返回当前值。
 - 全局暂停/恢复队列：任务区新增“暂停队列 / 恢复队列”按钮，暂停后 worker 不再派发新任务，正在运行的任务在下一个检查点（阶段边界、ASR/翻译/封装进度循环）挂起等待恢复，而不是被取消；暂停时长计入“等待”而非处理耗时（ETA 不受影响），挂起期间仍可取消/重启/停止任务。新增 `POST /api/pause`、`POST /api/resume`（幂等，返回 `paused`/`changed`），`GET /api/system` 增加 `paused` 字段供前端轮询同步状态；NAS 锁定时暂停/恢复接口仍可用。
 - 任务列表服务端分页与全量搜索：新增 `GET /api/jobs/page`（支持 `status`、`q`、`limit`、`offset`，返回 `total`、全局 `counts`、`active_ids`），后端只用轻量摘要行排序（运行中按进度 → 排队按队列顺序 → 终态最新在前），仅加载当前页的完整任务记录；前端改为每页 100 条的真分页（首页/上一页/页码下拉/下一页/末页），状态筛选与文件名/任务 ID 搜索改为服务端执行（大小写不敏感、`%`/`_` 转义）后再分页，计数来自全库而非当前页，不再受旧 `limit=200` 截断；队列缩短导致当前页越界时自动回到最后一页。
 - 语音识别“快速模式”替代原“跳过静音段（VAD）”开关：开启时同时启用保守 Silero VAD 与 faster-whisper 批量推理（`BatchedInferencePipeline` 把 VAD 后的多个 ≤30 秒语音块成批送入 GPU，新增 `ASR_BATCH_SIZE`，默认 `4`，保留 `word_timestamps` 词级时间戳）；关闭时改为完整音频顺序识别。网页任务卡显示“快速模式 / 标准模式”，健康接口返回 `asr_batch_size`；批量启动或首个语音块前失败会自动回退顺序解码并记录警告；旧任务 `vad_filter=true` 自动获得快速模式，`ASR_BATCH_SIZE=1` 可保留 VAD 但关闭批量。
