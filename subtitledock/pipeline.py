@@ -22,6 +22,7 @@ from .config import Settings
 from .errors import JobCancelled, JobRestart, PipelineError, ReplaceFallback
 from .files import safe_output_stem
 from .languages import base_language
+from .simplified import to_simplified
 from .media import (
     EmbedSubtitleTrack,
     expected_embedded_subtitle_count,
@@ -368,13 +369,15 @@ def _transcript_payload(
 
 
 def _load_cached_transcript(
-    path: Path, model_name: str, asr_signature: str
+    path: Path, model_name: str, asr_signature: str, *, simplify_zh: bool = False
 ) -> Transcript | None:
     """Load the work-dir transcript written before translation started.
 
     A service restart or option edit between ASR and SRT generation reuses it
     instead of transcribing the whole video again; any change to ASR options
-    changes the signature and forces a fresh transcription.
+    changes the signature and forces a fresh transcription. Chinese caches
+    written before traditional->simplified normalisation existed are also
+    normalised on load so retried jobs do not keep Traditional characters.
     """
     if not path.is_file():
         return None
@@ -384,16 +387,22 @@ def _load_cached_transcript(
             return None
         if data.get("asr_signature") != asr_signature:
             return None
+        detected_language = str(data.get("detected_language") or "unknown")
+        do_simplify = simplify_zh and base_language(detected_language) == "zh"
         segments = [
             Segment(
                 start=float(item["start"]),
                 end=float(item["end"]),
-                text=str(item["text"]),
+                text=to_simplified(str(item["text"]))
+                if do_simplify
+                else str(item["text"]),
                 words=[
                     Word(
                         start=float(word["start"]),
                         end=float(word["end"]),
-                        word=str(word["word"]),
+                        word=to_simplified(str(word["word"]))
+                        if do_simplify
+                        else str(word["word"]),
                     )
                     for word in item.get("words", [])
                 ],
@@ -403,7 +412,7 @@ def _load_cached_transcript(
         if not segments:
             return None
         return Transcript(
-            language=str(data.get("detected_language") or "unknown"),
+            language=detected_language,
             language_probability=float(data.get("language_probability") or 0.0),
             duration=float(data.get("duration") or 0.0),
             segments=segments,
@@ -585,7 +594,9 @@ def run_pipeline(
             cached_signature = signature_path.read_text(encoding="utf-8").strip()
         except OSError:
             cached_signature = ""
-    transcript = _load_cached_transcript(cache_path, model_name, asr_signature)
+    transcript = _load_cached_transcript(
+        cache_path, model_name, asr_signature, simplify_zh=settings.asr_zh_simplified
+    )
     if transcript is None and cached_signature and cached_signature != asr_signature:
         # ASR options changed: old partial recognition and translation
         # checkpoints belong to a different transcript.

@@ -1339,3 +1339,37 @@ def test_local_source_copy_resumes_unchanged_partial_file(tmp_path):
     pipeline._cache_local_source(source, dest, 100, events.append, lambda: None)
     assert dest.read_bytes() == source.read_bytes()
     assert events == [1.0]
+
+
+def test_cached_chinese_transcript_is_simplified(tmp_path):
+    transcript = Transcript(
+        language="zh",
+        language_probability=0.99,
+        duration=3.0,
+        segments=[
+            Segment(
+                start=0.0,
+                end=3.0,
+                text="這是漢字",
+                words=[Word(0.0, 1.0, "這是"), Word(1.0, 3.0, "漢字")],
+            )
+        ],
+    )
+    payload = pipeline._transcript_payload(
+        "a.mp4", "large-v3", transcript, asr_signature="sig"
+    )
+    path = tmp_path / "transcript.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    simplified = pipeline._load_cached_transcript(
+        path, "large-v3", "sig", simplify_zh=True
+    )
+    assert simplified is not None
+    assert simplified.segments[0].text == "这是汉字"
+    assert [w.word for w in simplified.segments[0].words] == ["这是", "汉字"]
+
+    raw = pipeline._load_cached_transcript(
+        path, "large-v3", "sig", simplify_zh=False
+    )
+    assert raw is not None
+    assert raw.segments[0].text == "這是漢字"

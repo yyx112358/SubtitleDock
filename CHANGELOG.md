@@ -6,7 +6,7 @@
 
 ### Added
 
-- 中文识别结果自动繁转简：Whisper 对中文（尤其 large-v3）常输出繁体或简繁混杂，现于识别阶段统一用 OpenCC `t2s` 转为简体后再写入字幕/实时预览（词时间戳同步转换）；新增 `ASR_ZH_SIMPLIFIED`（默认 `true`，`.env.example` 已补充，设为 `false` 可关闭）。翻译目标语言的“简体中文”约定不变。
+- 中文识别结果自动繁转简：Whisper 对中文（尤其 large-v3）常输出繁体或简繁混杂，现于识别阶段统一用 OpenCC `t2s` 转为简体后再写入字幕/实时预览（词时间戳同步转换）；复用旧识别缓存（重试/续跑）时也会同样转为简体；新增 `ASR_ZH_SIMPLIFIED`（默认 `true`，`.env.example` 已补充，设为 `false` 可关闭）。翻译目标语言的“简体中文”约定不变。
 - 新增收件箱排除文件夹：递归批量处理与单文件提交会跳过排除列表中的目录（写文件夹名如 `backup` 匹配任意层级同名目录；写相对路径如 `tv/done` 只排除该位置及其子目录；大小写不敏感、逗号或换行分隔）。网页“本地视频文件夹”卡片新增“排除文件夹”输入框，修改后立即生效并持久化到 `data/exclude_dirs.txt`（重启后保留，删除该文件回退到 `.env` 的 `INBOX_EXCLUDE_DIRS`）；新增 `GET/POST /api/exclude`，`GET /api/system` 增加 `exclude_folders`，批量删除弹窗会提示已排除的文件夹。
 - 新增 NAS 带宽总上限 `NAS_BANDWIDTH_LIMIT_MBPS`（Mbps，默认 `.env` 设为 400，0 表示关闭）：简单的全局节流，开启后源视频先按限速复制到本地再处理，成品写回 NAS 与 SHA-256 回读同样限速，避免多任务跑满千兆 LAN 导致家用网络断线；网页任务区提供“NAS 限速”输入框（0 表示不限速），修改后经 `POST /api/bandwidth` 立即生效并持久化到 `data/bandwidth_limit_mbps.txt`，重启后优先恢复（不再被环境变量覆盖），`GET /api/bandwidth` 与 `GET /api/system` 返回当前值。
 - 全局暂停/恢复队列：任务区新增“暂停队列 / 恢复队列”按钮，暂停后 worker 不再派发新任务，正在运行的任务在下一个检查点（阶段边界、ASR/翻译/封装进度循环）挂起等待恢复，而不是被取消；暂停时长计入“等待”而非处理耗时（ETA 不受影响），挂起期间仍可取消/重启/停止任务。新增 `POST /api/pause`、`POST /api/resume`（幂等，返回 `paused`/`changed`），`GET /api/system` 增加 `paused` 字段供前端轮询同步状态；NAS 锁定时暂停/恢复接口仍可用。
