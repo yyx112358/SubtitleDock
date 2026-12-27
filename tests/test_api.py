@@ -100,6 +100,12 @@ def test_health_root_and_upload_flow(settings):
         assert finished["latest_translation_text"] == "live translation"
         assert finished["latest_start"] == 12.5
         assert finished["latest_end"] == 15.0
+        assert finished["preview_lines"]["source"] == [
+            {"text": "live source", "start": 12.5, "end": 15.0}
+        ]
+        assert finished["preview_lines"]["translation"] == [
+            {"text": "live translation", "start": 12.5, "end": 15.0}
+        ]
         assert finished["stage_started_at"]
         assert finished["waiting_for"] is None
         assert finished["llm_prompt_tokens"] == 120
@@ -1600,6 +1606,55 @@ def test_job_out_preserves_subtitle_track(settings):
         }
         listed = client.get("/api/jobs?limit=5").json()
         assert listed[0]["artifacts"] == finished["artifacts"]
+
+
+def test_done_job_preview_backfilled_from_srt(settings):
+    settings.ensure_dirs()
+    (settings.inbox_dir / "old.mp4").write_bytes(b"video")
+    artifacts = [
+        Artifact("old.ja.srt", "subtitle", 1, track="source"),
+        Artifact("old.zh.srt", "subtitle", 1, track="translation"),
+    ]
+    source_srt = (
+        "1\n00:00:00,000 --> 00:00:01,000\nこんにちは\n\n"
+        "2\n00:00:01,500 --> 00:00:02,000\nさようなら\n"
+    )
+    target_srt = (
+        "1\n00:00:00,000 --> 00:00:01,000\n你好\n\n"
+        "2\n00:00:01,500 --> 00:00:02,000\n再见\n"
+    )
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        (output_dir / "old.ja.srt").write_text(source_srt, encoding="utf-8")
+        (output_dir / "old.zh.srt").write_text(target_srt, encoding="utf-8")
+        return PipelineResult(
+            artifacts=artifacts, warnings=[], detected_language="ja", translated=True
+        )
+
+    manager = JobManager(settings, runner=runner)
+    app = create_app(settings=settings, manager=manager)
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/jobs",
+            json={"filename": "old.mp4", "options": {"target_lang": "zh", "source_lang": "ja"}},
+        ).json()
+        finished = _wait_job(client, created["id"])
+        assert finished["status"] == "done"
+        # Simulate a job finished before preview history was persisted.
+        manager.store.update(created["id"], preview_lines=None)
+        listed = client.get("/api/jobs?limit=5").json()
+        entry = next(item for item in listed if item["id"] == created["id"])
+        assert entry["preview_lines"]["source"] == [
+            {"text": "こんにちは", "start": 0.0, "end": 1.0},
+            {"text": "さようなら", "start": 1.5, "end": 2.0},
+        ]
+        assert entry["preview_lines"]["translation"] == [
+            {"text": "你好", "start": 0.0, "end": 1.0},
+            {"text": "再见", "start": 1.5, "end": 2.0},
+        ]
+        cached = manager.store.get(created["id"])
+        assert cached is not None
+        assert cached.preview_lines["source"][-1]["text"] == "さようなら"
 
 
 def test_retry_failed_job_endpoints_reuse_transcript(settings):

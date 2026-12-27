@@ -40,6 +40,82 @@ from .types import Artifact, PipelineResult
 
 logger = logging.getLogger(__name__)
 
+MAX_PREVIEW_LINES = 200
+
+
+def empty_preview_lines() -> dict[str, list[dict[str, object]]]:
+    return {"source": [], "translation": []}
+
+
+def _preview_time(value: object) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def normalise_preview_lines(value: object) -> dict[str, list[dict[str, object]]]:
+    result = empty_preview_lines()
+    if not isinstance(value, dict):
+        return result
+    for key in ("source", "translation"):
+        raw = value.get(key)
+        if not isinstance(raw, list):
+            continue
+        lines: list[dict[str, object]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            lines.append(
+                {
+                    "text": text,
+                    "start": _preview_time(item.get("start")),
+                    "end": _preview_time(item.get("end")),
+                }
+            )
+        result[key] = lines[-MAX_PREVIEW_LINES:] if lines else []
+    return result
+
+
+def append_preview_line(
+    lines: list[dict[str, object]],
+    text: str,
+    start: object,
+    end: object,
+) -> bool:
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    start_value = _preview_time(start)
+    end_value = _preview_time(end)
+    if lines:
+        last = lines[-1]
+        last_start = last.get("start")
+        last_end = last.get("end")
+
+        def _same(left: object, right: object) -> bool:
+            if left is None and right is None:
+                return True
+            if left is None or right is None:
+                return False
+            return abs(float(left) - float(right)) < 0.02
+
+        if (
+            last.get("text") == clean
+            and _same(last_start, start_value)
+            and _same(last_end, end_value)
+        ):
+            return False
+    lines.append({"text": clean, "start": start_value, "end": end_value})
+    if len(lines) > MAX_PREVIEW_LINES:
+        del lines[:-MAX_PREVIEW_LINES]
+    return True
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -146,6 +222,9 @@ class JobRecord:
     latest_end: float | None = None
     latest_translation_start: float | None = None
     latest_translation_end: float | None = None
+    preview_lines: dict[str, list[dict[str, object]]] = field(
+        default_factory=empty_preview_lines
+    )
     duration: float | None = None
     waiting_for: str | None = None
     # Time spent paused waiting for another job's stage lock. ``waited_ms``
@@ -215,6 +294,7 @@ class JobStore:
                         latest_end REAL,
                         latest_translation_start REAL,
                         latest_translation_end REAL,
+                        preview_lines TEXT,
                         duration REAL,
                         waiting_for TEXT,
                         waited_ms INTEGER NOT NULL DEFAULT 0,
@@ -244,6 +324,8 @@ class JobStore:
                     )
                 if "wait_started_at" not in existing_columns:
                     conn.execute("ALTER TABLE jobs ADD COLUMN wait_started_at TEXT")
+                if "preview_lines" not in existing_columns:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN preview_lines TEXT")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_jobs_dedupe "
                     "ON jobs(input_path, options_key, status)"
@@ -271,6 +353,12 @@ class JobStore:
                     track=str(item.get("track", "") or ""),
                 )
             )
+        raw_preview: object = {}
+        if "preview_lines" in row.keys():
+            try:
+                raw_preview = json.loads(row["preview_lines"] or "{}")
+            except ValueError:
+                raw_preview = {}
         return JobRecord(
             id=row["id"],
             status=JobStatus(row["status"]),
@@ -296,6 +384,7 @@ class JobStore:
             latest_end=row["latest_end"],
             latest_translation_start=row["latest_translation_start"],
             latest_translation_end=row["latest_translation_end"],
+            preview_lines=normalise_preview_lines(raw_preview),
             duration=row["duration"],
             waiting_for=row["waiting_for"],
             waited_ms=int(row["waited_ms"] or 0),
@@ -342,6 +431,7 @@ class JobStore:
                 "latest_end",
                 "latest_translation_start",
                 "latest_translation_end",
+                "preview_lines",
                 "duration",
                 "waiting_for",
                 "waited_ms",
@@ -386,6 +476,10 @@ class JobStore:
                 record.latest_end,
                 record.latest_translation_start,
                 record.latest_translation_end,
+                json.dumps(
+                    record.preview_lines or empty_preview_lines(),
+                    ensure_ascii=False,
+                ),
                 record.duration,
                 record.waiting_for,
                 record.waited_ms,
@@ -421,6 +515,10 @@ class JobStore:
                 [asdict(item) if isinstance(item, Artifact) else item for item in (value or [])],
                 ensure_ascii=False,
             )
+        if field_name == "preview_lines":
+            if isinstance(value, str):
+                return value
+            return json.dumps(normalise_preview_lines(value), ensure_ascii=False)
         if field_name == "translated":
             return None if value is None else int(bool(value))
         return value
@@ -445,6 +543,7 @@ class JobStore:
             "latest_end",
             "latest_translation_start",
             "latest_translation_end",
+            "preview_lines",
             "duration",
             "waiting_for",
             "waited_ms",
@@ -748,6 +847,7 @@ class JobStore:
                         latest_source_text = NULL, latest_translation_text = NULL,
                         latest_start = NULL, latest_end = NULL,
                         latest_translation_start = NULL, latest_translation_end = NULL,
+                        preview_lines = NULL,
                         waiting_for = NULL, waited_ms = 0, stage_waited_ms = 0,
                         wait_started_at = NULL,
                         stage_started_at = NULL, started_at = NULL,
@@ -1080,6 +1180,7 @@ class JobManager:
                     latest_end=None,
                     latest_translation_start=None,
                     latest_translation_end=None,
+                preview_lines=empty_preview_lines(),
                     waiting_for=None,
                     waited_ms=0,
                     stage_waited_ms=0,
@@ -1477,6 +1578,7 @@ class JobManager:
                 latest_end=None,
                 latest_translation_start=None,
                 latest_translation_end=None,
+                preview_lines=empty_preview_lines(),
                 waiting_for=None,
                 waited_ms=0,
                 stage_waited_ms=0,
@@ -1549,6 +1651,7 @@ class JobManager:
                 latest_end=None,
                 latest_translation_start=None,
                 latest_translation_end=None,
+                preview_lines=empty_preview_lines(),
                 waiting_for=None,
                 waited_ms=0,
                 stage_waited_ms=0,
@@ -1947,6 +2050,7 @@ class JobManager:
         stage_waited_ms = int(record.stage_waited_ms or 0)
         waiting_now = record.waiting_for
         wait_started_at = record.wait_started_at
+        preview_lines = normalise_preview_lines(record.preview_lines)
 
         def report(stage: Stage | str, progress: float, **details: object) -> None:
             nonlocal current_stage, waited_ms, stage_waited_ms
@@ -2019,6 +2123,33 @@ class JobManager:
             ):
                 if details.get(time_key) is not None:
                     fields[time_key] = float(details[time_key])
+            preview_changed = False
+            if "latest_source_text" in details:
+                source_text = str(details.get("latest_source_text") or "")
+                if source_text.strip() and append_preview_line(
+                    preview_lines["source"],
+                    source_text,
+                    details.get("latest_start", fields.get("latest_start")),
+                    details.get("latest_end", fields.get("latest_end")),
+                ):
+                    preview_changed = True
+            if "latest_translation_text" in details:
+                translation_text = str(details.get("latest_translation_text") or "")
+                if translation_text.strip() and append_preview_line(
+                    preview_lines["translation"],
+                    translation_text,
+                    details.get(
+                        "latest_translation_start",
+                        details.get("latest_start", fields.get("latest_translation_start")),
+                    ),
+                    details.get(
+                        "latest_translation_end",
+                        details.get("latest_end", fields.get("latest_translation_end")),
+                    ),
+                ):
+                    preview_changed = True
+            if preview_changed:
+                fields["preview_lines"] = preview_lines
             if details.get("duration"):
                 fields["duration"] = float(details["duration"])  # type: ignore[arg-type]
             if details.get("detected_language"):
@@ -2230,7 +2361,9 @@ class JobManager:
                             wait_started_at=None,
                             error=None,
                             stage_started_at=utc_now_iso(),
+                            preview_lines=empty_preview_lines(),
                         )
+                        preview_lines = empty_preview_lines()
                     logger.info(
                         "job %s options changed; restarting affected stages (%s)",
                         job_id,

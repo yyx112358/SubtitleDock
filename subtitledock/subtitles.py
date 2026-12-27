@@ -512,6 +512,49 @@ def _srt_time(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
 
+_SRT_TIMING_RE = re.compile(
+    r"(\d+):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*"
+    r"(\d+):(\d{2}):(\d{2})[,.](\d{1,3})"
+)
+
+
+def _srt_seconds(hours: str, minutes: str, seconds: str, millis: str) -> float:
+    return (
+        int(hours) * 3600
+        + int(minutes) * 60
+        + int(seconds)
+        + int(millis.ljust(3, "0")[:3]) / 1000
+    )
+
+
+def parse_srt(text: str) -> list[tuple[float, float, str]]:
+    """Parse SRT text into ``(start, end, one-line text)`` cues."""
+    normalized = (text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    cues: list[tuple[float, float, str]] = []
+    for block in re.split(r"\n\s*\n", normalized.strip()):
+        lines = [line.strip() for line in block.split("\n") if line.strip()]
+        timing_index = next(
+            (index for index, line in enumerate(lines) if "-->" in line), None
+        )
+        if timing_index is None:
+            continue
+        match = _SRT_TIMING_RE.search(lines[timing_index])
+        if match is None:
+            continue
+        start = _srt_seconds(*match.group(1, 2, 3, 4))
+        end = _srt_seconds(*match.group(5, 6, 7, 8))
+        body_parts = lines[timing_index + 1 :]
+        if not body_parts:
+            continue
+        body = body_parts[0]
+        for part in body_parts[1:]:
+            separator = "" if (_is_cjk_char(body[-1]) or _is_cjk_char(part[0])) else " "
+            body = f"{body}{separator}{part}"
+        if body:
+            cues.append((start, end, body))
+    return cues
+
+
 def format_srt(cues: list[Cue], *, track: str = "translation") -> str:
     """Render SRT for one track: source, translation or bilingual."""
     if track not in {"source", "translation", "bilingual"}:

@@ -6,6 +6,7 @@ from subtitledock.subtitles import (
     build_cues,
     finalize_timings,
     format_srt,
+    parse_srt,
     wrap_cues,
     wrap_text,
 )
@@ -139,6 +140,19 @@ def test_format_srt_and_layout_warnings():
     wrap_cues([long_cue], cfg, "zh")
     warnings = analyze_cues([long_cue], cfg, "zh")
     assert any("超过" in warning for warning in warnings)
+
+
+def test_parse_srt_reads_formatted_blocks():
+    cues = [
+        Cue(1.0, 2.5, "Hello", ["Hello"]),
+        Cue(3661.001, 3662.0, "中文", ["中", "文"]),
+    ]
+    parsed = parse_srt(format_srt(cues))
+    assert len(parsed) == 2
+    assert parsed[0] == (1.0, 2.5, "Hello")
+    assert abs(parsed[1][0] - 3661.001) < 1e-6
+    assert parsed[1][1] == 3662.0
+    assert parsed[1][2] == "中文"
 
 
 def test_chinese_uses_cjk_widths():

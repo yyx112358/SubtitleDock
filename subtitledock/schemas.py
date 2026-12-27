@@ -172,6 +172,17 @@ class ArtifactOut(BaseModel):
     track: str = ""
 
 
+class PreviewLine(BaseModel):
+    text: str = ""
+    start: float | None = None
+    end: float | None = None
+
+
+class PreviewLines(BaseModel):
+    source: list[PreviewLine] = Field(default_factory=list)
+    translation: list[PreviewLine] = Field(default_factory=list)
+
+
 class JobOut(BaseModel):
     id: str
     status: JobStatus
@@ -195,6 +206,7 @@ class JobOut(BaseModel):
     latest_end: float | None = None
     latest_translation_start: float | None = None
     latest_translation_end: float | None = None
+    preview_lines: PreviewLines = Field(default_factory=PreviewLines)
     duration: float | None = None
     # What actually happened at output time: sidecar, mp4, replace,
     # fallback_sidecar or output_only.

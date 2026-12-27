@@ -25,10 +25,11 @@ from .asr import device_info
 from .config import Settings
 from .errors import JobActiveError
 from .files import clean_filename
-from .jobs import JobManager, JobRecord
+from .jobs import MAX_PREVIEW_LINES, JobManager, JobRecord
 from .languages import LANGUAGE_LABELS, base_language
 from .media import probe_duration_seconds
 from .nas import NasError, NasMounter, normalize_subpath
+from .subtitles import parse_srt
 from .sysmon import SystemMonitor
 from .schemas import (
     ArtifactOut,
@@ -153,6 +154,9 @@ def to_job_out(
         latest_translation_text=record.latest_translation_text,
         latest_start=record.latest_start,
         latest_end=record.latest_end,
+        latest_translation_start=record.latest_translation_start,
+        latest_translation_end=record.latest_translation_end,
+        preview_lines=record.preview_lines or {"source": [], "translation": []},
         duration=record.duration,
         output_mode_actual=record.output_mode_actual,
         waiting_for=record.waiting_for,
@@ -269,7 +273,84 @@ def create_app(
             return source
         return None
 
+    def preview_lines_from_artifacts(record: JobRecord) -> dict[str, list[dict[str, object]]]:
+        def load_srt(artifact: Artifact) -> list[dict[str, object]]:
+            path = _artifact_path(settings, record, artifact)
+            if path is None or not path.is_file():
+                return []
+            try:
+                content = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return []
+            lines = [
+                {"text": item_text, "start": start, "end": end}
+                for start, end, item_text in parse_srt(content)
+            ]
+            return lines[-MAX_PREVIEW_LINES:]
+
+        source_artifact = next(
+            (
+                item
+                for item in record.artifacts
+                if item.kind == "subtitle" and item.track == "source"
+            ),
+            None,
+        )
+        translation_artifact = next(
+            (
+                item
+                for item in record.artifacts
+                if item.kind == "subtitle" and item.track == "translation"
+            ),
+            None,
+        )
+        source_lines = load_srt(source_artifact) if source_artifact else []
+        translation_lines = (
+            load_srt(translation_artifact) if translation_artifact else []
+        )
+        if not source_lines:
+            transcript_artifact = next(
+                (item for item in record.artifacts if item.kind == "transcript"), None
+            )
+            if transcript_artifact is not None:
+                path = _artifact_path(settings, record, transcript_artifact)
+                if path is not None and path.is_file():
+                    try:
+                        payload = json.loads(path.read_text(encoding="utf-8"))
+                        for segment in payload.get("segments") or []:
+                            item_text = str(segment.get("text") or "").strip()
+                            if not item_text:
+                                continue
+                            source_lines.append(
+                                {
+                                    "text": item_text,
+                                    "start": segment.get("start"),
+                                    "end": segment.get("end"),
+                                }
+                            )
+                        source_lines = source_lines[-MAX_PREVIEW_LINES:]
+                    except (OSError, ValueError, TypeError, AttributeError):
+                        pass
+        return {"source": source_lines, "translation": translation_lines}
+
+    def ensure_preview_lines(record: JobRecord) -> JobRecord:
+        if record.status != JobStatus.DONE:
+            return record
+        current = record.preview_lines or {}
+        if current.get("source") or current.get("translation"):
+            return record
+        lines = preview_lines_from_artifacts(record)
+        if not (lines["source"] or lines["translation"]):
+            return record
+        record.preview_lines = lines
+        try:
+            manager.store.update(record.id, preview_lines=lines)
+        except Exception:  # noqa: BLE001 - backfill must never break listings
+            logger.debug("cannot persist preview backfill for %s", record.id, exc_info=True)
+        return record
+
     def job_out(record: JobRecord) -> JobOut:
+        ensure_preview_lines(record)
         position = (
             manager.queue_position(record.id)
             if record.status == JobStatus.QUEUED
@@ -1097,6 +1178,8 @@ def create_app(
         ordered = sorted(enumerate(summaries), key=sort_key)
         page_ids = [row[1] for _, row in ordered[offset : offset + limit]]
         records = manager.store.get_many(page_ids)
+        for record in records:
+            ensure_preview_lines(record)
         jobs = [
             to_job_out(
                 record,

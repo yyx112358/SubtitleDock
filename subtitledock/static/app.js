@@ -1688,6 +1688,57 @@ function lyricEntryText(entry) {
   return entry.time ? `[${entry.time}] ${entry.text}` : entry.text;
 }
 
+function previewEntriesFromJob(job, kind) {
+  const preview = job && job.preview_lines;
+  const lines = preview && Array.isArray(preview[kind]) ? preview[kind] : [];
+  const entries = [];
+  for (const line of lines) {
+    if (!line) continue;
+    const text = String(line.text || "").trim();
+    if (!text) continue;
+    const hasStart = line.start !== null && line.start !== undefined;
+    const hasEnd = line.end !== null && line.end !== undefined;
+    const time = hasStart || hasEnd
+      ? formatSubtitleRange(hasStart ? line.start : undefined, hasEnd ? line.end : undefined)
+      : "";
+    const last = entries[entries.length - 1];
+    if (last && last.text === text && last.time === time) continue;
+    entries.push({ text, time });
+  }
+  return entries;
+}
+
+function sameLyricEntry(left, right) {
+  return Boolean(left && right) && left.text === right.text && left.time === right.time;
+}
+
+function mergeLyricHistory(state, remoteEntries) {
+  if (!remoteEntries || remoteEntries.length === 0) return false;
+  if (state.entries.length === 0) {
+    state.entries = remoteEntries.map((entry) => ({ text: entry.text, time: entry.time }));
+    const last = state.entries[state.entries.length - 1];
+    state.lastText = last.text;
+    state.lastTime = last.time;
+    return true;
+  }
+  const currentLast = state.entries[state.entries.length - 1];
+  let matched = -1;
+  for (let index = remoteEntries.length - 1; index >= 0; index -= 1) {
+    if (sameLyricEntry(remoteEntries[index], currentLast)) {
+      matched = index;
+      break;
+    }
+  }
+  if (matched === -1 || matched === remoteEntries.length - 1) return false;
+  for (const entry of remoteEntries.slice(matched + 1)) {
+    state.entries.push({ text: entry.text, time: entry.time });
+  }
+  const last = state.entries[state.entries.length - 1];
+  state.lastText = last.text;
+  state.lastTime = last.time;
+  return true;
+}
+
 function updateLyricBlock(
   block,
   key,
@@ -1695,28 +1746,41 @@ function updateLyricBlock(
   placeholder,
   animate,
   startSec,
-  endSec
+  endSec,
+  remoteEntries
 ) {
   if (!block) return;
   const state = lyricState(key);
+  const beforeCount = state.entries.length;
+  const remoteActive = Array.isArray(remoteEntries) && remoteEntries.length > 0;
+  const merged = mergeLyricHistory(state, remoteEntries);
+  const remoteAdded = merged && beforeCount > 0 && state.entries.length > beforeCount;
   const value = (text || "").trim();
   const timeLabel = value ? formatSubtitleRange(startSec, endSec) : "";
-  const isNew =
-    Boolean(value) && (value !== state.lastText || timeLabel !== state.lastTime);
-  const previousEntry =
-    state.entries.length > 0 ? state.entries[state.entries.length - 1] : null;
-  if (isNew) {
-    state.entries.push({ text: value, time: timeLabel });
-    state.lastText = value;
-    state.lastTime = timeLabel;
+  let isNew = false;
+  if (remoteActive) {
+    isNew = remoteAdded;
+  } else {
+    isNew = Boolean(value) && (value !== state.lastText || timeLabel !== state.lastTime);
+    if (isNew) {
+      state.entries.push({ text: value, time: timeLabel });
+      state.lastText = value;
+      state.lastTime = timeLabel;
+    }
   }
+  const previousEntry =
+    state.entries.length > 1 ? state.entries[state.entries.length - 2] : null;
 
   const viewport = block.querySelector('[data-role="lyric-viewport"]');
   const history = block.querySelector('[data-role="lyric-history"]');
   const current = block.querySelector('[data-role="lyric-current"]');
   if (!viewport || !history || !current) return;
   const latestTime = block.querySelector('[data-role="lyric-latest-time"]');
-  if (latestTime) latestTime.textContent = timeLabel;
+  if (latestTime) {
+    const lastEntry =
+      state.entries.length > 0 ? state.entries[state.entries.length - 1] : null;
+    latestTime.textContent = remoteActive && lastEntry ? lastEntry.time : timeLabel;
+  }
 
   const newViewport = state.viewport !== viewport;
   if (newViewport) {
@@ -2105,7 +2169,8 @@ function renderJob(job, queueRank) {
     placeholders.source,
     false,
     job.latest_start,
-    job.latest_end
+    job.latest_end,
+    previewEntriesFromJob(job, "source")
   );
   updateLyricBlock(
     translationBlock,
@@ -2114,7 +2179,8 @@ function renderJob(job, queueRank) {
     placeholders.translation,
     false,
     translationTimeRange(job).start,
-    translationTimeRange(job).end
+    translationTimeRange(job).end,
+    previewEntriesFromJob(job, "translation")
   );
   liveTexts.append(sourceBlock, translationBlock);
   card.append(liveTexts);
@@ -2274,7 +2340,8 @@ function updateLiveJob(job) {
     placeholders.source,
     true,
     job.latest_start,
-    job.latest_end
+    job.latest_end,
+    previewEntriesFromJob(job, "source")
   );
   updateLyricBlock(
     card.querySelector('[data-live-kind="translation"]'),
@@ -2283,7 +2350,8 @@ function updateLiveJob(job) {
     placeholders.translation,
     true,
     translationTimeRange(job).start,
-    translationTimeRange(job).end
+    translationTimeRange(job).end,
+    previewEntriesFromJob(job, "translation")
   );
 }
 

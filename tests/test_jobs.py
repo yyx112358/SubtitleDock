@@ -63,6 +63,16 @@ def test_job_store_roundtrip_and_interrupted_recovery(settings):
         latest_end=3.25,
         latest_translation_start=1.8,
         latest_translation_end=3.25,
+        preview_lines={
+            "source": [
+                {"text": "こんにちは", "start": 1.5, "end": 2.0},
+                {"text": "こんにちは2", "start": 2.0, "end": 3.25},
+            ],
+            "translation": [
+                {"text": "你好", "start": 1.8, "end": 2.5},
+                {"text": "你好2", "start": 2.5, "end": 3.25},
+            ],
+        },
         duration=42.5,
         waiting_for="transcribing",
         llm_prompt_tokens=120,
@@ -84,6 +94,8 @@ def test_job_store_roundtrip_and_interrupted_recovery(settings):
     assert loaded.latest_end == 3.25
     assert loaded.latest_translation_start == 1.8
     assert loaded.latest_translation_end == 3.25
+    assert [line["text"] for line in loaded.preview_lines["source"]] == ["こんにちは", "こんにちは2"]
+    assert [line["text"] for line in loaded.preview_lines["translation"]] == ["你好", "你好2"]
     assert loaded.duration == 42.5
     assert loaded.waiting_for == "transcribing"
     assert loaded.llm_prompt_tokens == 120
@@ -107,6 +119,7 @@ def test_job_store_roundtrip_and_interrupted_recovery(settings):
     assert recovered.started_at is None
     assert recovered.latest_source_text is None
     assert recovered.latest_translation_start is None
+    assert recovered.preview_lines == {"source": [], "translation": []}
     assert recovered.duration == 42.5
     assert recovered.waiting_for is None
     assert recovered.llm_total_tokens == 150
@@ -324,6 +337,70 @@ def test_manager_delete_and_clear_failed_cleanup(settings, tmp_path):
         assert manager.store.list() == []
         assert inbox_video.is_file()
         assert manager.clear_failed() == 0
+    finally:
+        manager.shutdown()
+
+
+def test_manager_records_rolling_preview_lines(settings, tmp_path):
+    settings.ensure_dirs()
+    input_file = tmp_path / "preview.mp4"
+    input_file.write_bytes(b"x")
+
+    def runner(input_path, params, settings_arg, work_dir, output_dir, report, check_cancel):
+        report(Stage.TRANSCRIBING, 20.0, latest_source_text="一", latest_start=0.0, latest_end=1.0)
+        report(
+            Stage.TRANSCRIBING,
+            25.0,
+            latest_source_text="二",
+            latest_start=1.0,
+            latest_end=2.0,
+            latest_translation_text="one",
+            latest_translation_start=0.0,
+            latest_translation_end=1.0,
+        )
+        report(
+            Stage.TRANSLATING,
+            70.0,
+            latest_source_text="二",
+            latest_start=1.0,
+            latest_end=2.0,
+            latest_translation_text="two",
+            latest_translation_start=1.0,
+            latest_translation_end=2.0,
+        )
+        # Repeated reports must not duplicate preview history.
+        report(
+            Stage.TRANSLATING,
+            70.0,
+            latest_source_text="二",
+            latest_start=1.0,
+            latest_end=2.0,
+            latest_translation_text="two",
+            latest_translation_start=1.0,
+            latest_translation_end=2.0,
+        )
+        return PipelineResult(artifacts=[], warnings=[], detected_language="ja", translated=True)
+
+    manager = JobManager(settings, runner=runner)
+    manager.start()
+    try:
+        job = manager.submit(JobParams(source_lang="ja", target_lang="zh"), input_file, "preview.mp4")
+        job_id = job.id
+        done = _wait_for(
+            lambda: (
+                row
+                if (row := manager.store.get(job_id)) and row.status == JobStatus.DONE
+                else None
+            )
+        )
+        assert done.preview_lines["source"] == [
+            {"text": "一", "start": 0.0, "end": 1.0},
+            {"text": "二", "start": 1.0, "end": 2.0},
+        ]
+        assert done.preview_lines["translation"] == [
+            {"text": "one", "start": 0.0, "end": 1.0},
+            {"text": "two", "start": 1.0, "end": 2.0},
+        ]
     finally:
         manager.shutdown()
 
