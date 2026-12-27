@@ -1049,6 +1049,63 @@ def run_pipeline(
     embed_tracks = _build_embed_tracks(srt_paths, source_lang, target_lang, translated)
     emit(Stage.RENDERING, 92.0)
 
+    # Jobs that reuse a cached transcript skip the audio-extraction block
+    # above, so make sure the source video is still staged locally before the
+    # mux reads it. Reading big videos directly from a network share inside
+    # ffmpeg bypasses the bandwidth cap and can knock an SMB server offline
+    # when several retranslations run in parallel.
+    if (
+        (replace_mode or should_mux)
+        and cache_source_wanted
+        and media.has_video
+        and source_cache is None
+        and source_size > 0
+    ):
+        emit(Stage.MUXING, 92.0, waiting_for="")
+        copied = False
+        try:
+            free = shutil.disk_usage(work_dir).free
+        except OSError:
+            free = 0
+        need = source_size * 2 + 256 * 1024 * 1024
+        if free >= need:
+            try:
+                _cache_local_source(
+                    input_path,
+                    cache_candidate,
+                    source_size,
+                    lambda fraction: None,
+                    cancel_check,
+                )
+                source_cache = cache_candidate
+                mux_input_path = cache_candidate
+                copied = True
+            except JobCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 - fall back to shared path
+                logger.warning(
+                    "cannot cache source %s locally (%s); reading from network share",
+                    input_path.name,
+                    exc,
+                )
+                source_cache = None
+                mux_input_path = input_path
+                try:
+                    cache_candidate.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        else:
+            logger.warning(
+                "not enough local disk for source cache (%s); reading from network share",
+                input_path.name,
+            )
+            try:
+                cache_candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if copied:
+            logger.info("cached source locally for mux: %s", cache_candidate)
+
     if sidecar:
         actual_mode = "sidecar"
     elif replace_mode:

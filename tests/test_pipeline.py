@@ -1425,3 +1425,107 @@ def test_pipeline_skips_cached_chinese_transcript_when_option_enabled(
             lambda *args, **kwargs: None,
             lambda: None,
         )
+
+
+@requires_ffmpeg
+def test_pipeline_retranslate_caches_source_locally_under_bandwidth_limit(
+    settings, sample_video, tmp_path, monkeypatch
+):
+    """Retranslation skips extraction/ASR, but replace muxing must still read a
+    throttled local copy instead of hitting the NAS directly from ffmpeg."""
+    from subtitledock import bandwidth
+
+    assert settings.cache_source_local is False
+    settings.preview_translation = False
+    bandwidth.configure(80.0)
+    nas_dir = tmp_path / "nas-retranslate"
+    nas_dir.mkdir()
+    video = nas_dir / "retranslate.mp4"
+    shutil.copyfile(sample_video, video)
+    work_dir = tmp_path / "work-retranslate"
+    output_dir = tmp_path / "out-retranslate"
+    work_dir.mkdir()
+
+    def fail_extract(*args, **kwargs):
+        raise AssertionError("extract_audio must be skipped for cached transcripts")
+
+    def fail_transcribe(*args, **kwargs):
+        raise AssertionError("transcribe_audio must be skipped for cached transcripts")
+
+    class FakeTranslator:
+        def __init__(self, settings_arg):
+            self.warnings = []
+            self.usage = {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+                "cached_tokens": 0,
+                "requests": 1,
+            }
+
+        def translate(self, cues, **kwargs):
+            kwargs["progress_cb"](1.0)
+            kwargs["cancel_check"]()
+            return [replace(cue, text="你好", lines=[]) for cue in cues]
+
+    monkeypatch.setattr(pipeline, "extract_audio", fail_extract)
+    monkeypatch.setattr(pipeline, "transcribe_audio", fail_transcribe)
+    monkeypatch.setattr(pipeline, "LLMTranslator", FakeTranslator)
+
+    seen: dict[str, object] = {}
+    real_mux = pipeline.mux_embedded_local
+
+    def spy_mux(source, *args, **kwargs):
+        seen["mux"] = source
+        return real_mux(source, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "mux_embedded_local", spy_mux)
+
+    params = JobParams(
+        target_lang="zh", source_lang="ja", output_mode="replace", mux=True
+    )
+    model_name = (params.model or settings.asr_model).strip()
+    signature = pipeline._asr_signature(model_name, params, settings)
+    (work_dir / "transcript.json").write_text(
+        json.dumps(
+            {
+                "input": video.name,
+                "model": model_name,
+                "detected_language": "ja",
+                "language_probability": 0.95,
+                "duration": 2.0,
+                "segments": [
+                    {"start": 0.0, "end": 1.0, "text": "こんにちは", "words": []},
+                ],
+                "asr_signature": signature,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (work_dir / "transcript.signature").write_text(signature, encoding="utf-8")
+
+    reports: list[tuple[Stage, float]] = []
+
+    def report(stage, progress, **details):
+        reports.append((stage, progress))
+
+    try:
+        result = pipeline.run_pipeline(
+            video,
+            params,
+            settings,
+            work_dir,
+            output_dir,
+            report,
+            lambda: None,
+        )
+    finally:
+        bandwidth.configure(0.0)
+
+    assert result.output_mode_actual == "replace"
+    local_copy = work_dir / "source.mp4"
+    assert local_copy.is_file()
+    assert seen["mux"] == local_copy
+    progress_values = [progress for _, progress in reports]
+    assert progress_values == sorted(progress_values)
