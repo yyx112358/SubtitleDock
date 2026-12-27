@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 _UNC_RE = re.compile(r"^//[^/\s]+/[^/]+(?:/[^/]*)*$")
 _SMB_VERS_RE = re.compile(r"^\d+(?:\.\d+)*$")
+_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$")
 _CONTROL_CHARS = ("\n", "\r", "\x00")
 
 
@@ -144,6 +145,8 @@ class NasMounter:
         self._state_path = (
             Path(state_path) if state_path is not None else settings.data_dir / "nas_state.json"
         )
+        self._host_path = self._state_path.with_name("nas_host.txt")
+        self._host_override = self._load_host_override()
         self._lock = threading.Lock()
         self._subpath = self._load_selected_subpath()
         self._cred_path = self._state_path.with_name("nas_credentials.enc")
@@ -157,8 +160,25 @@ class NasMounter:
         return self.settings.nas_required
 
     @property
+    def default_host(self) -> str:
+        parts = [p for p in self.settings.nas_unc.strip().replace("\\", "/").split("/") if p]
+        return parts[0] if len(parts) >= 2 else ""
+
+    @property
+    def host(self) -> str:
+        """Effective NAS host: the runtime override (if set) or NAS_UNC's host."""
+        return self._host_override or self.default_host
+
+    @property
     def unc(self) -> str:
-        return self.settings.nas_unc.strip()
+        raw = self.settings.nas_unc.strip()
+        if not raw or not self._host_override:
+            return raw
+        parts = [p for p in raw.replace("\\", "/").split("/") if p]
+        if len(parts) < 2 or parts[0] == self._host_override:
+            return raw
+        parts[0] = self._host_override
+        return "//" + "/".join(parts)
 
     @property
     def share_root(self) -> str:
@@ -347,6 +367,86 @@ class NasMounter:
                 self._auto_attempting = False
                 self._auto_error = error
         return ok, error
+
+    def _load_host_override(self) -> str:
+        try:
+            text = self._host_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+        if text and _HOST_RE.match(text):
+            return text
+        return ""
+
+    def _rebase_state_share(self) -> None:
+        """Keep the selected subfolder when the NAS host/address changes."""
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict) or not isinstance(data.get("subpath"), str):
+            return
+        try:
+            subpath = normalize_subpath(data["subpath"])
+        except NasError:
+            return
+        temp = self._state_path.with_suffix(f".tmp-{secrets.token_hex(4)}")
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            temp.write_text(
+                json.dumps({"share": self.share_root, "subpath": subpath}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.replace(temp, self._state_path)
+        except OSError as exc:
+            logger.warning("cannot rebase NAS state share: %s", exc)
+
+    def set_host(self, host: str) -> str:
+        """Persist an alternate NAS IP/hostname, replacing the host part of NAS_UNC."""
+        if not self.required:
+            raise NasError("未配置 NAS_UNC，无需设置 NAS 地址。")
+        text = (host or "").strip()
+        if not text:
+            raise NasError("请输入 NAS 地址（IP 或主机名）。")
+        if len(text) > 253 or not _HOST_RE.match(text):
+            raise NasError("NAS 地址格式无效，请填写 IP 或主机名，例如 192.168.1.10。")
+        with self._lock:
+            old_override = self._host_override
+            old_unc = self.unc
+            new_override = "" if text == self.default_host else text
+            self._host_override = new_override
+            new_unc = self.unc
+            if not _UNC_RE.match(new_unc):
+                self._host_override = old_override
+                raise NasError("NAS_UNC 格式无效，应类似 //192.168.1.10/共享名/目录。")
+            if new_unc != old_unc and self.mounted() and not self.unmount():
+                self._host_override = old_override
+                raise NasError("无法断开旧的 NAS 连接，请重启服务后重试。")
+            try:
+                if new_override:
+                    _write_private_text(self._host_path, new_override + "\n")
+                else:
+                    self._host_path.unlink(missing_ok=True)
+            except OSError as exc:
+                self._host_override = old_override
+                raise NasError("无法保存 NAS 地址，请检查数据目录权限。") from exc
+            if new_unc != old_unc:
+                self._rebase_state_share()
+                logger.info("NAS host set to %s (mounted path %s)", text, new_unc)
+            return self.host
+
+    def unmount(self) -> bool:
+        """Detach the current CIFS mount so the share can be remounted elsewhere."""
+        if not self.mounted():
+            return True
+        for cmd in (["umount", str(self._mountpoint)], ["umount", "-l", str(self._mountpoint)]):
+            try:
+                subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if not self.mounted():
+                return True
+        logger.warning("cannot unmount NAS at %s", self._mountpoint)
+        return not self.mounted()
 
     def _load_selected_subpath(self) -> str:
         """Load the persisted inbox subfolder (never credentials)."""

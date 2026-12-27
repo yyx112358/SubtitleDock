@@ -3387,12 +3387,24 @@ async function handleNasLocked() {
   }
 }
 
+function updateNasUncDisplay() {
+  const unc = $("#nasUnc");
+  if (!unc) return;
+  const info = nasInfo || {};
+  const hostInput = $("#nasHost");
+  const host = ((hostInput && hostInput.value) || info.host || "").trim();
+  const parts = String(info.share_root || info.unc || "").split("/").filter(Boolean);
+  const share = parts[1] || "";
+  unc.textContent = host && share ? `//${host}/${share}` : info.share_root || info.unc || "";
+}
+
 function showNasLogin(info) {
   nasLocked = true;
   nasInfo = info;
   const overlay = $("#nasLogin");
-  const unc = $("#nasUnc");
-  if (unc) unc.textContent = info.share_root || info.unc || "";
+  const hostInput = $("#nasHost");
+  if (hostInput) hostInput.value = info.host || "";
+  updateNasUncDisplay();
   const vers = $("#nasVers");
   if (vers && !vers.value) vers.value = info.vers || "3.0";
   renderNasFolder();
@@ -3419,6 +3431,7 @@ function hideNasLogin() {
 
 async function handleNasLogin(event) {
   event.preventDefault();
+  const host = ($("#nasHost")?.value || "").trim();
   const username = $("#nasUsername").value.trim();
   const password = $("#nasPassword").value;
   const domain = ($("#nasDomain")?.value || "").trim();
@@ -3429,6 +3442,11 @@ async function handleNasLogin(event) {
   const button = $("#nasLoginBtn");
   errorBox.classList.add("hidden");
   errorBox.textContent = "";
+  if (!host) {
+    errorBox.textContent = "请输入 NAS 地址（IP 或主机名）。";
+    errorBox.classList.remove("hidden");
+    return;
+  }
   if (!username || !password) {
     errorBox.textContent = "请输入用户名和密码。";
     errorBox.classList.remove("hidden");
@@ -3441,7 +3459,7 @@ async function handleNasLogin(event) {
     const data = await apiFetch("/api/nas/mount", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, password, domain, vers, remember }),
+      body: JSON.stringify({ host, username, password, domain, vers, remember }),
     });
     if (!data || !data.mounted) throw new Error("挂载未完成");
     $("#nasPassword").value = "";
@@ -3823,6 +3841,8 @@ async function init() {
   initSysMonitor();
   initJobFilters();
   $("#nasLoginForm").addEventListener("submit", handleNasLogin);
+  const nasHostInput = $("#nasHost");
+  if (nasHostInput) nasHostInput.addEventListener("input", updateNasUncDisplay);
   $("#nasForgetBtn")?.addEventListener("click", forgetNasCredentials);
   $("#jobForm").addEventListener("submit", handleUpload);
   $("#inboxRefresh").addEventListener("click", loadInbox);

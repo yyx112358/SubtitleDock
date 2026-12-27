@@ -292,3 +292,82 @@ def test_saved_credentials_are_bound_to_current_share(tmp_path):
     ok, error = changed.auto_mount()
     assert ok is False
     assert error and "共享路径已变更" in error
+
+
+def test_host_override_updates_unc_and_persists(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    settings.ensure_dirs()
+    mounter = NasMounter(settings, cred_dir=tmp_path / "shm")
+    assert mounter.host == "192.168.1.10"
+    assert mounter.unc == "//192.168.1.10/share/--NOT YET"
+
+    assert mounter.set_host("192.168.1.99") == "192.168.1.99"
+    assert mounter.unc == "//192.168.1.99/share/--NOT YET"
+    assert mounter.share_root == "//192.168.1.99/share"
+    assert (settings.data_dir / "nas_host.txt").read_text(encoding="utf-8").strip() == "192.168.1.99"
+
+    reloaded = NasMounter(settings, cred_dir=tmp_path / "shm")
+    assert reloaded.host == "192.168.1.99"
+    assert reloaded.unc == "//192.168.1.99/share/--NOT YET"
+
+    # An explicit hostname with dots/hyphens is accepted; resetting to the
+    # NAS_UNC host removes the override file and falls back to .env.
+    reloaded.set_host("my-nas.local")
+    assert reloaded.unc == "//my-nas.local/share/--NOT YET"
+    reloaded.set_host("192.168.1.10")
+    assert not (settings.data_dir / "nas_host.txt").exists()
+    assert reloaded.unc == "//192.168.1.10/share/--NOT YET"
+
+    for bad in ("", "   ", "192.168.1.10/share", "http://nas", "nas name", "-bad"):
+        with pytest.raises(NasError):
+            mounter.set_host(bad)
+
+
+def test_host_override_keeps_selected_subpath_and_mounts_new_host(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    settings.ensure_dirs()
+    mounter = NasMounter(settings, cred_dir=tmp_path / "shm")
+    state = {"mounted": True}
+    target = settings.inbox_dir / "videos"
+    target.mkdir(parents=True)
+    monkeypatch.setattr(nas, "is_cifs_mounted", lambda path: state["mounted"])
+    assert mounter.select_subpath("videos") == "videos"
+
+    mounted_cmd = {}
+
+    umounted = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "umount":
+            umounted.append(cmd[1:])
+            state["mounted"] = False
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        mounted_cmd["unc"] = cmd[3]
+        mounted_cmd["target"] = cmd[4]
+        state["mounted"] = True
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(nas.subprocess, "run", fake_run)
+    assert mounter.set_host("10.0.0.8") == "10.0.0.8"
+    assert state["mounted"] is False  # old connection detached before switching
+    assert umounted == [[str(settings.inbox_dir)]]
+    mounter.mount("alice", "pw")
+    assert mounted_cmd == {"unc": "//10.0.0.8/share", "target": str(settings.inbox_dir)}
+    reloaded = NasMounter(settings, cred_dir=tmp_path / "shm")
+    assert reloaded.selected_subpath == "videos"
+    assert json.loads((settings.data_dir / "nas_state.json").read_text(encoding="utf-8")) == {
+        "share": "//10.0.0.8/share",
+        "subpath": "videos",
+    }
+
+
+def test_saved_credentials_must_match_new_host(tmp_path):
+    settings = _settings(tmp_path)
+    settings.nas_cred_key = "master-passphrase-123456"
+    mounter = NasMounter(settings, cred_dir=tmp_path / "shm")
+    assert mounter.save_credentials("alice", "good") is True
+    mounter.set_host("10.0.0.8")
+    with pytest.raises(NasCredentialError):
+        mounter.load_credentials()
+    assert mounter.save_credentials("alice", "good") is True
+    assert mounter.load_credentials()["username"] == "alice"

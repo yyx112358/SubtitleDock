@@ -635,6 +635,7 @@ def test_clear_failed_endpoint(settings):
 class _FakeMounter:
     def __init__(self, required: bool = True, settings=None):
         self.required = required
+        self.host = "192.168.1.10" if required else ""
         self.unc = "//192.168.1.10/share/--NOT YET" if required else ""
         self.share_root = "//192.168.1.10/share" if required else ""
         self.vers = "3.0" if required else ""
@@ -646,6 +647,9 @@ class _FakeMounter:
 
     def mounted(self) -> bool:
         return self.mounted_state
+
+    def set_host(self, host):
+        self.host = host
 
     def inbox_path(self):
         return self._inbox_dir
@@ -879,6 +883,7 @@ def test_nas_not_configured_has_no_login_gate(settings):
             "required": False,
             "mounted": False,
             "unc": "",
+            "host": "",
             "share_root": "",
             "vers": "",
             "inbox_relative": "",
@@ -902,6 +907,7 @@ def test_nas_not_configured_has_no_login_gate(settings):
 class _FakeMounter:
     def __init__(self, required: bool = True, settings=None):
         self.required = required
+        self.host = "192.168.1.10" if required else ""
         self.unc = "//192.168.1.10/share/--NOT YET" if required else ""
         self.share_root = "//192.168.1.10/share" if required else ""
         self.vers = "3.0" if required else ""
@@ -913,6 +919,9 @@ class _FakeMounter:
 
     def mounted(self) -> bool:
         return self.mounted_state
+
+    def set_host(self, host):
+        self.host = host
 
     def inbox_path(self):
         return self._inbox_dir
@@ -992,6 +1001,7 @@ def test_nas_not_configured_has_no_login_gate(settings):
             "required": False,
             "mounted": False,
             "unc": "",
+            "host": "",
             "share_root": "",
             "vers": "",
             "inbox_relative": "",
@@ -2170,3 +2180,39 @@ def test_skip_chinese_source_api_is_persisted(settings):
         cleared = client.post("/api/skip-zh", json={"enabled": False})
         assert cleared.json() == {"enabled": False}
         assert client.get("/api/system").json()["skip_chinese_source"] is False
+
+
+def test_nas_mount_can_change_host(settings):
+    settings.ensure_dirs()
+    settings.nas_unc = "//192.168.1.10/share/--NOT YET"
+    mounter = _FakeMounter(settings=settings)
+    manager = JobManager(settings, runner=_runner)
+    app = create_app(settings=settings, manager=manager, mounter=mounter)
+    with TestClient(app) as client:
+        status = client.get("/api/nas/status").json()
+        assert status["host"] == "192.168.1.10"
+
+        bad_type = client.post(
+            "/api/nas/mount",
+            json={"host": 123, "username": "alice", "password": "good"},
+        )
+        assert bad_type.status_code == 400
+
+        ok = client.post(
+            "/api/nas/mount",
+            json={"host": "192.168.1.77", "username": "alice", "password": "good"},
+        )
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["mounted"] is True
+        assert mounter.host == "192.168.1.77"
+        assert client.get("/api/nas/status").json()["host"] == "192.168.1.77"
+        assert manager.nas_ready is True
+
+        # Re-posting the same host while already mounted is a no-op unlock.
+        again = client.post(
+            "/api/nas/mount",
+            json={"host": "192.168.1.77", "username": "alice", "password": "good"},
+        )
+        assert again.status_code == 200
+        assert again.json()["mounted"] is True
+        assert mounter.calls.count(("alice", "good", "", None)) == 1

@@ -472,6 +472,7 @@ def create_app(
             "required": required,
             "mounted": mounted,
             "unc": mounter.unc if required else "",
+            "host": str(getattr(mounter, "host", "") or "") if required else "",
             "share_root": mounter.share_root if required else "",
             "vers": mounter.vers if required else "",
             "inbox_relative": mounter.selected_subpath if required else "",
@@ -504,15 +505,23 @@ def create_app(
         """
         if not mounter.required:
             raise HTTPException(status_code=400, detail="未配置 NAS_UNC，无需挂载。")
-        if mounter.mounted():
-            manager.mark_nas_ready()
-            return {"mounted": True}
         try:
             payload = await request.json()
         except Exception as exc:  # noqa: BLE001
+            if mounter.mounted():
+                manager.mark_nas_ready()
+                return {"mounted": True, **nas_status_payload()}
             raise HTTPException(status_code=400, detail="请求格式无效。") from exc
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="请求格式无效。")
+        host = payload.get("host")
+        if host is not None and not isinstance(host, str):
+            raise HTTPException(status_code=400, detail="NAS 地址格式无效。")
+        host = host.strip() if isinstance(host, str) else ""
+        current_host = str(getattr(mounter, "host", "") or "")
+        if mounter.mounted() and (not host or host == current_host):
+            manager.mark_nas_ready()
+            return {"mounted": True, **nas_status_payload()}
         username = payload.get("username")
         password = payload.get("password")
         domain = payload.get("domain") or ""
@@ -528,6 +537,14 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail="当前配置不支持加密保存 NAS 密码。"
             )
+        if host:
+            set_host = getattr(mounter, "set_host", None)
+            if not callable(set_host):
+                raise HTTPException(status_code=400, detail="当前配置不支持修改 NAS 地址。")
+            try:
+                set_host(host)
+            except NasError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
             mounter.mount(username, password, domain, vers or None)
         except NasError as exc:

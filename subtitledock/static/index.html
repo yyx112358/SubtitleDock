@@ -362,9 +362,13 @@
         <span class="nas-badge">SubtitleDock</span>
         <h2 id="nasLoginTitle">登录 NAS</h2>
         <p class="nas-desc">
-          请输入 NAS 账号完成共享挂载。挂载后可在任务页面选择要处理的文件夹。
+          请输入 NAS 地址和账号完成共享挂载。NAS 的 IP 变化时可直接修改上方地址。挂载后可在任务页面选择要处理的文件夹。
         </p>
       </div>
+      <label class="nas-field">
+        <span>NAS 地址（IP 或主机名）</span>
+        <input id="nasHost" name="host" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="例如 192.168.1.10" required>
+      </label>
       <p class="nas-path">共享路径：<code id="nasUnc"></code></p>
       <label class="nas-field">
         <span>用户名</span>
