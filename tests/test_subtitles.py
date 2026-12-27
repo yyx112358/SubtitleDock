@@ -184,3 +184,53 @@ def test_bilingual_srt_stacks_source_above_translation_each_wrapped():
     translation = format_srt([cue], track="translation")
     assert "one two" in source and "一二三" not in source
     assert "一二三" in translation and "one two" not in translation
+
+
+def test_wrap_cjk_prefers_punctuation_and_avoids_orphan_lines():
+    lines, overflow = wrap_text("不太明白，不太清楚什么是要去了，但感觉非常", 20, 2)
+    assert lines == ["不太明白，不太清楚什么是要去了，", "但感觉非常"]
+    assert overflow is False
+
+    lines, overflow = wrap_text("よくなってなんかこんな感じなのかなってはい", 20, 2)
+    assert lines == ["よくなってなんかこんな感じなのかなって", "はい"]
+    assert overflow is False
+
+
+def test_build_cues_prefers_particle_breaks_and_ignores_stretched_pause():
+    texts = [
+        "よく", "分", "か", "ん", "ない", "んだ", "な", "あんまり", "何", "が",
+        "いく", "の", "か", "ちょっと", "分", "か", "ん", "ない", "んです",
+        "けど", "すごい", "気", "持", "ち", "よく",
+    ]
+    words: list[Word] = []
+    cursor = 0.0
+    for text in texts:
+        words.append(Word(start=cursor, end=cursor + 0.25, word=text))
+        cursor += 0.25
+    segment = Segment(start=0.0, end=cursor, text="".join(texts), words=words)
+    cfg = _cfg(width_cjk=10, max_duration=5.0, pause_break=1.0)
+    cues = build_cues([segment], cfg, "ja")
+
+    assert "".join(cue.text for cue in cues) == "".join(texts)
+    assert all(len(cue.text) <= cfg.max_chars("ja") for cue in cues)
+    assert all(cue.end - cue.start <= cfg.max_duration + 0.001 for cue in cues)
+    assert any(cue.text.endswith("けど") for cue in cues)
+    assert any("気持ちよく" in cue.text for cue in cues)
+    assert all(cue.text != "気" for cue in cues)
+
+    # A stretched single-character timestamp with a silence gap inside a word
+    # must not cut 気持ちよく into 気 + 持ちよく.
+    stretched = [
+        Word(0.0, 1.6, "気"),
+        Word(3.8, 4.05, "持"),
+        Word(4.05, 4.3, "ち"),
+        Word(4.3, 4.55, "よく"),
+        Word(4.55, 4.8, "し"),
+        Word(4.8, 5.05, "て"),
+        Word(5.05, 5.3, "くれる"),
+    ]
+    seg2 = Segment(0.0, 5.3, "".join(w.word for w in stretched), words=stretched)
+    cues2 = build_cues(
+        [seg2], _cfg(width_cjk=20, max_duration=6.0, pause_break=1.0), "ja"
+    )
+    assert [cue.text for cue in cues2] == ["気持ちよくしてくれる"]

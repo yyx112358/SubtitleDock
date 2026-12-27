@@ -1704,6 +1704,144 @@ class JobManager:
                 skipped += 1
         return retried, reused, skipped
 
+    def retranslate_job(self, job_id: str) -> tuple[JobRecord | None, str]:
+        """Re-run segmentation and translation from an existing transcript.
+
+        Audio extraction and ASR are skipped entirely: the saved transcript is
+        staged into the work directory and the job re-enters the queue at the
+        translation stage.  Returns ``(record, action)`` where action is one of
+        ``missing``, ``active``, ``not_allowed``, ``source_missing``,
+        ``no_transcript``, ``error`` or ``queued``.
+        """
+        with self._state_lock:
+            record = self.store.get(job_id)
+            if record is None:
+                return None, "missing"
+            if record.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+                return record, "active"
+            if record.status not in (
+                JobStatus.DONE,
+                JobStatus.FAILED,
+                JobStatus.CANCELED,
+            ):
+                return record, "not_allowed"
+            source = Path(record.input_path)
+            try:
+                source_exists = source.is_file()
+            except OSError:
+                logger.warning(
+                    "retranslate: cannot stat source for %s (NAS mount issue?)",
+                    job_id,
+                )
+                source_exists = False
+            if not source_exists:
+                return record, "source_missing"
+            model_name = (record.params.model or self.settings.asr_model).strip()
+            if not model_name:
+                return record, "no_transcript"
+            try:
+                signature = _asr_signature(model_name, record.params, self.settings)
+            except Exception:  # noqa: BLE001
+                return record, "no_transcript"
+            stem = safe_output_stem(record.input_name)
+            output_dir = self.settings.output_dir / job_id
+            work_dir = self.settings.work_dir / job_id
+            retry_dir = self._retry_cache_dir(job_id)
+            candidates = (
+                output_dir / f"{stem}.transcript.json",
+                retry_dir / "transcript.json",
+                work_dir / "transcript.json",
+            )
+            transcript_raw: str | None = None
+            seen: set[Path] = set()
+            for candidate in candidates:
+                if candidate in seen or not candidate.is_file():
+                    continue
+                seen.add(candidate)
+                try:
+                    raw = candidate.read_text(encoding="utf-8")
+                    data = json.loads(raw)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if (
+                    data.get("model") != model_name
+                    or data.get("asr_signature") != signature
+                    or not data.get("segments")
+                ):
+                    continue
+                transcript_raw = raw
+                break
+            if transcript_raw is None:
+                return record, "no_transcript"
+
+            # Remove old artifacts only after the transcript has been read;
+            # stage a clean work directory with just the transcript so the
+            # translation checkpoint cannot suppress re-translation.
+            self._remove_job_artifacts(record)
+            try:
+                work_dir.mkdir(parents=True, exist_ok=True)
+                (work_dir / "transcript.json").write_text(
+                    transcript_raw, encoding="utf-8", newline="\n"
+                )
+                (work_dir / "transcript.signature").write_text(
+                    signature, encoding="utf-8"
+                )
+            except OSError as exc:
+                logger.warning(
+                    "retranslate: cannot stage transcript for %s: %s", job_id, exc
+                )
+                return record, "error"
+
+            self.store.update(
+                job_id,
+                status=JobStatus.QUEUED,
+                stage=Stage.QUEUED,
+                progress=65.0,
+                error=None,
+                warnings=[],
+                artifacts=[],
+                detected_language=None,
+                translated=None,
+                latest_source_text=None,
+                latest_translation_text=None,
+                latest_start=None,
+                latest_end=None,
+                latest_translation_start=None,
+                latest_translation_end=None,
+                preview_lines=empty_preview_lines(),
+                waiting_for=None,
+                waited_ms=0,
+                stage_waited_ms=0,
+                wait_started_at=None,
+                llm_prompt_tokens=0,
+                llm_completion_tokens=0,
+                llm_total_tokens=0,
+                llm_cached_tokens=0,
+                llm_requests=0,
+                stage_started_at=None,
+                started_at=None,
+                finished_at=None,
+                output_mode_actual=None,
+                result_size=None,
+                result_mtime_ns=None,
+            )
+            self._restart_flags.discard(job_id)
+            self._skip_flags.discard(job_id)
+            event = self._events.get(job_id)
+            if event is None:
+                event = threading.Event()
+                self._events[job_id] = event
+            else:
+                event.clear()
+            self._forget_job_schedule(job_id)
+            with self._asr_claim_lock:
+                self._needs_asr_cache[job_id] = False
+            self._queue.put(job_id)
+            self._queue.promote(job_id)
+            return self.store.get(job_id), "queued"
+
     def _retry_cache_dir(self, job_id: str) -> Path:
         return self.settings.output_dir / job_id / "retry"
 

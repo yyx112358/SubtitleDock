@@ -2271,3 +2271,87 @@ def test_nas_mount_can_change_host(settings):
         assert again.status_code == 200
         assert again.json()["mounted"] is True
         assert mounter.calls.count(("alice", "good", "", None)) == 1
+
+
+def test_retranslate_endpoint_reuses_saved_transcript_without_asr(settings):
+    from subtitledock.files import safe_output_stem
+    from subtitledock.pipeline import _asr_signature
+
+    settings.ensure_dirs()
+    video = settings.inbox_dir / "retranslate video.mp4"
+    video.write_bytes(b"source bytes")
+    params = {"target_lang": "zh", "source_lang": "ja"}
+    signature = _asr_signature(settings.asr_model, JobParams(**params), settings)
+    calls: list[str] = []
+
+    def runner(input_path, params_arg, settings_arg, work_dir, output_dir, report, check_cancel):
+        calls.append(params_arg.target_lang)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        if getattr(input_path, "name", "") == "retranslate video.mp4":
+            if len(calls) == 1:
+                payload = {
+                    "input": "retranslate video.mp4",
+                    "model": settings.asr_model,
+                    "detected_language": "ja",
+                    "language_probability": 0.9,
+                    "duration": 2.0,
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "こんにちは", "words": []}],
+                    "asr_signature": signature,
+                }
+                stem = safe_output_stem("retranslate video.mp4")
+                (output_dir / f"{stem}.transcript.json").write_text(
+                    json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+                )
+                (work_dir / "translate_checkpoint.json").write_text("{}", encoding="utf-8")
+            else:
+                # The cached transcript is staged fresh; no stale translation
+                # checkpoint or old subtitle artifact survives.
+                assert (work_dir / "transcript.json").is_file()
+                assert (work_dir / "transcript.signature").is_file()
+                assert not (work_dir / "translate_checkpoint.json").exists()
+                assert not (output_dir / "retranslate video.zh.srt").exists()
+        srt = output_dir / "retranslate video.zh.srt"
+        srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+        return PipelineResult(
+            artifacts=[Artifact(srt.name, "subtitle", srt.stat().st_size)],
+            warnings=[],
+            detected_language="ja",
+            translated=True,
+        )
+
+    manager = JobManager(settings, runner=runner)
+    app = create_app(settings=settings, manager=manager)
+    with TestClient(app) as client:
+        created = client.post("/api/jobs", json={"filename": video.name, "options": params})
+        assert created.status_code == 200, created.text
+        job_id = created.json()["id"]
+        done = _wait_job(client, job_id)
+        assert done["status"] == "done", done
+        assert len(calls) == 1
+
+        response = client.post(f"/api/jobs/{job_id}/retranslate")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["transcript_reused"] is True
+        assert body["job"]["status"] in {"queued", "running", "done"}
+        finished = _wait_job(client, job_id)
+        assert finished["status"] == "done", finished
+        assert len(calls) == 2
+        assert client.post("/api/jobs/missing/retranslate").status_code == 404
+
+        # A job without a matching saved transcript cannot skip ASR.
+        (settings.inbox_dir / "no-cache.mp4").write_bytes(b"source bytes")
+        other = client.post(
+            "/api/jobs", json={"filename": "no-cache.mp4", "options": params}
+        )
+        assert other.status_code == 200, other.text
+        other_id = other.json()["id"]
+        _wait_job(client, other_id)
+        # The runner above wrote a transcript for every job, so remove it to
+        # exercise the missing-cache path.
+        shutil.rmtree(settings.output_dir / other_id, ignore_errors=True)
+        shutil.rmtree(settings.work_dir / other_id, ignore_errors=True)
+        missing_cache = client.post(f"/api/jobs/{other_id}/retranslate")
+        assert missing_cache.status_code == 409
+        assert "识别转录" in missing_cache.json()["detail"]

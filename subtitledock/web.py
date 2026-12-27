@@ -1220,6 +1220,29 @@ def create_app(
             )
         return RetryOut(job=job_out(record), transcript_reused=reused)
 
+    @app.post("/api/jobs/{job_id}/retranslate", response_model=RetryOut)
+    def retranslate_job(job_id: str) -> RetryOut:
+        record, action = manager.retranslate_job(job_id)
+        if record is None or action == "missing":
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if action == "active":
+            raise HTTPException(status_code=409, detail="任务正在排队或运行中，无法重新翻译")
+        if action == "not_allowed":
+            raise HTTPException(status_code=409, detail="该任务没有可复用的语音识别结果")
+        if action == "source_missing":
+            raise HTTPException(
+                status_code=400,
+                detail="源视频文件不存在，无法重新封装或替换，请确认 NAS 已挂载后重试",
+            )
+        if action == "no_transcript":
+            raise HTTPException(
+                status_code=409,
+                detail="找不到与该任务参数匹配的识别转录，只能重新识别",
+            )
+        if action == "error":
+            raise HTTPException(status_code=500, detail="准备识别转录失败，请稍后再试")
+        return RetryOut(job=job_out(record), transcript_reused=True)
+
     @app.post("/api/jobs/retry-failed", response_model=RetryFailedOut)
     def retry_failed_jobs() -> RetryFailedOut:
         retried, reused, skipped = manager.retry_failed_jobs()

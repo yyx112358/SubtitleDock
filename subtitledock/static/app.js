@@ -2259,6 +2259,15 @@ function renderJob(job, queueRank) {
     retry.addEventListener("click", () => retryJob(job, retry));
     actions.append(retry);
   }
+  if (job.status === "done") {
+    const retranslateLabel = job.translated === false ? "重新生成字幕" : "重新翻译";
+    const retranslate = el("button", "small", retranslateLabel);
+    retranslate.type = "button";
+    retranslate.title =
+      "复用已完成的语音识别结果，重新切分并生成字幕；不会重新进行语音识别";
+    retranslate.addEventListener("click", () => retranslateJob(job, retranslate));
+    actions.append(retranslate);
+  }
   const edit = el("button", "small", "调整选项");
   edit.type = "button";
   edit.title = "修改该任务的选项；运行中保存后会重启受影响阶段";
@@ -2925,6 +2934,30 @@ async function retryJob(job, button) {
         : `${prefix}（没有可复用转录，将重新识别）`,
       "success"
     );
+    await refreshJobs();
+  } catch (err) {
+    showToast(err.message);
+    button.disabled = false;
+    button.textContent = originalText;
+  }
+}
+
+async function retranslateJob(job, button) {
+  const label = job.translated === false ? "重新生成字幕" : "重新翻译";
+  const confirmed = await askConfirm({
+    title: `${label}（跳过语音识别）`,
+    message: `将复用该任务已完成的语音识别结果，按当前字幕切分与翻译规则重新生成字幕，不会重新进行语音识别。\n原有字幕文件会被覆盖，继续吗？`,
+    confirmText: label,
+  });
+  if (!confirmed) return;
+  const originalText = button.textContent;
+  button.disabled = true;
+  button.textContent = "处理中…";
+  try {
+    await apiFetch(`/api/jobs/${encodeURIComponent(job.id)}/retranslate`, {
+      method: "POST",
+    });
+    showToast("已加入队列：复用识别转录重新生成字幕，不会重新语音识别", "success");
     await refreshJobs();
   } catch (err) {
     showToast(err.message);

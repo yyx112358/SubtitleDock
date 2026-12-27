@@ -18,6 +18,28 @@ _OPENING_PUNCT = set("（「『【《〈([{")
 _BREAK_PUNCT = set("。！？!?…，,、；;：:.")
 _SENTENCE_END = set("。！？.!?…")
 _QUOTE_STRIP = "”’\"'」』）)]}"
+# Multi-character particles/conjunctions after which a subtitle may naturally
+# break, and discourse starters that prefer to begin the next cue.  Single
+# Japanese kana are deliberately excluded: Whisper emits them one character at
+# a time, so treating them as particles would cut words such as 気持ちよく.
+_JA_BREAK_AFTER = {
+    "けど", "けれど", "けれども", "から", "ので", "のに", "なら", "ならば",
+    "って", "たり", "だり", "ながら", "つつ", "ます", "ました", "ません",
+    "でした", "です", "でしょう", "だろう", "ましょう", "でしょうか",
+    "かな", "かしら", "よね", "んだ", "んです", "のだ", "ものの", "ところで",
+    "とか", "なんて", "くらい", "ぐらい", "ばかり", "だけ", "しか", "ほど",
+    "より", "みたい", "ながらも", "ため", "もの", "こと", "わけ", "はず",
+    "つもり", "ところ", "あと", "とき",
+}
+_JA_BREAK_BEFORE = {
+    "はい", "うん", "いや", "えっと", "えー", "でも", "だから", "それで",
+    "じゃあ", "じゃ",
+}
+_ZH_BREAK_AFTER = {
+    "的", "了", "吗", "呢", "吧", "啊", "呀", "哦", "嘛", "着", "过",
+    "和", "或", "但", "而", "却", "所以", "因为", "如果", "然后", "不过",
+    "还是", "就是", "可以", "一下", "的时候", "之后", "以前", "以后",
+}
 
 
 def normalize_text(text: str) -> str:
@@ -151,11 +173,79 @@ def _fix_line_breaks(lines: list[str]) -> list[str]:
     return [line for line in (line.strip() for line in lines) if line]
 
 
+def _contains_cjk(text: str) -> bool:
+    return any(_is_cjk_char(char) for char in text)
+
+
+def _prefer_punctuation_breaks(lines: list[str], width: int) -> list[str]:
+    """For CJK lines, prefer breaking after punctuation when the tail fits.
+
+    Example: a 21-character line wrapped as 20+1 becomes 16+5 when a comma
+    sits at position 16, instead of splitting a word at the width boundary.
+    """
+    if not _contains_cjk("".join(lines)):
+        return lines
+    changed = True
+    while changed:
+        changed = False
+        for index in range(len(lines) - 1):
+            left, right = lines[index], lines[index + 1]
+            if not left or not right or len(right) >= width:
+                continue
+            min_pos = max(1, width // 2)
+            cut = 0
+            for pos in range(len(left) - 1, min_pos - 1, -1):
+                if left[pos] in _BREAK_PUNCT:
+                    cut = pos + 1
+                    break
+            if not cut or cut >= len(left):
+                continue
+            tail = left[cut:]
+            if not tail.strip() or len(tail) + len(right) > width:
+                continue
+            left = left[:cut]
+            right = tail + right
+            if left and right and left[-1] not in _OPENING_PUNCT:
+                lines[index] = left
+                lines[index + 1] = right
+                changed = True
+                break
+    return lines
+
+
+def _rebalance_orphan_line(lines: list[str]) -> list[str]:
+    """Avoid a one-character final line by pulling a character from the line above.
+
+    Never splits Latin words or moves closing punctuation to the next line.
+    """
+    if len(lines) < 2 or len(lines[-1]) >= 2:
+        return lines
+    previous, last = lines[-2], lines[-1]
+    if len(previous) <= 2:
+        return lines
+    carry = 0
+    while len(last) < 2 and len(previous) - carry > 2:
+        char = previous[-1 - carry]
+        if char in _CLOSING_PUNCT or char in _OPENING_PUNCT:
+            break
+        if char.isascii() and char.isalnum():
+            break
+        carry += 1
+        last = previous[-carry:] + last
+    if not carry:
+        return lines
+    lines[-2] = previous[:-carry].rstrip()
+    lines[-1] = last.lstrip()
+    return [line for line in lines if line]
+
+
 def wrap_text(text: str, width: int, max_lines: int) -> tuple[list[str], bool]:
     """Wrap subtitle text into at most (preferably) ``max_lines`` lines.
 
     Returns ``(lines, overflow)``. Text is never truncated; ``overflow`` tells
-    the caller that the preferred line count was exceeded.
+    the caller that the preferred line count was exceeded.  CJK text prefers
+    breaks after punctuation and avoids a single orphan character on the last
+    line, so words like 非常 or はい stay together.
     """
     text = normalize_text(text)
     if not text:
@@ -184,6 +274,9 @@ def wrap_text(text: str, width: int, max_lines: int) -> tuple[list[str], bool]:
     if current:
         lines.append(current)
 
+    lines = _fix_line_breaks(lines)
+    lines = _prefer_punctuation_breaks(lines, width)
+    lines = _rebalance_orphan_line(lines)
     lines = _fix_line_breaks(lines)
     return lines, len(lines) > max_lines
 
@@ -304,6 +397,126 @@ def _ends_with(text: str, chars: set[str]) -> bool:
     return bool(stripped) and stripped[-1] in chars
 
 
+def _is_bogus_pause(previous: _Token, current: _Token) -> bool:
+    """Whether a pause between tokens is likely a stretched timestamp.
+
+    Whisper sometimes stretches a single Japanese character over a long time
+    (e.g. 気 lasting 2.1s and 持 starting 2.5s later), which used to cut
+    気持ちよく into a one-character cue 気 followed by 持ちよく.
+    """
+    text_length = len(normalize_text(previous.text))
+    return text_length <= 1 and (previous.end - previous.start) >= 1.0
+
+
+def _break_after_words(language: str) -> set[str]:
+    if language.startswith("ja"):
+        return _JA_BREAK_AFTER
+    if language.startswith("zh"):
+        return _ZH_BREAK_AFTER
+    return set()
+
+
+def _only_trailing_particles(tokens: list[_Token], index: int, last: int) -> bool:
+    """True when tokens after ``index`` are only short final particles.
+
+    Breaking after んだ in "言ったんだ|よ" would leave the final よ stranded in
+    the next cue, so keep the natural limit in that case.
+    """
+    if index >= last:
+        return False
+    for token in tokens[index + 1 : last + 1]:
+        text = normalize_text(token.text)
+        if len(text) > 1 and text not in _JA_BREAK_AFTER:
+            return False
+    return True
+
+
+def _choose_break(
+    tokens: list[_Token],
+    start_index: int,
+    last: int,
+    cfg: SubtitleConfig,
+    language: str,
+    max_chars: int,
+) -> int:
+    """Pick a natural cue boundary at or before ``last``.
+
+    Punctuation beats a short pause, which beats a particle/conjunction or a
+    discourse starter.  If nothing natural is found, keep the original limit.
+    """
+    if last <= start_index:
+        return last
+    min_chars = max(6, max_chars // 3)
+    min_particle_chars = max(8, int(max_chars * 0.6))
+    pause_threshold = min(0.4, max(0.15, cfg.pause_break * 0.5))
+    break_after = _break_after_words(language)
+    is_cjk = bool(break_after) or language.startswith("ko")
+    best_index = last
+    best_score = 0
+    for index in range(start_index, last + 1):
+        candidate_text = normalize_text(
+            "".join(token.text for token in tokens[start_index : index + 1])
+        )
+        candidate_len = len(candidate_text)
+        if index != last and candidate_len < min_chars:
+            continue
+        score = 0
+        if _ends_with(candidate_text, _BREAK_PUNCT):
+            score = 3
+        else:
+            if index < last:
+                next_token = tokens[index + 1]
+                gap = next_token.start - tokens[index].end
+                if gap >= pause_threshold and not _is_bogus_pause(
+                    tokens[index], next_token
+                ):
+                    score = 2
+            if score == 0 and is_cjk and candidate_len >= min_particle_chars:
+                token_text = normalize_text(tokens[index].text)
+                trailing_ja = language.startswith("ja") and _only_trailing_particles(
+                    tokens, index, last
+                )
+                if token_text in break_after and not trailing_ja:
+                    score = 1
+                elif (
+                    language.startswith("ja")
+                    and not trailing_ja
+                    and index + 1 <= last
+                    and normalize_text(tokens[index + 1].text) in _JA_BREAK_BEFORE
+                ):
+                    score = 1
+        if score > best_score or (
+            score == best_score and score > 0 and index > best_index
+        ):
+            best_score = score
+            best_index = index
+    return best_index
+
+
+def _merge_tiny_chunks(
+    chunks: list[Cue], cfg: SubtitleConfig, language: str
+) -> list[Cue]:
+    """Merge a 1-2 character fragment into its neighbour when timing allows."""
+    max_chars = cfg.max_chars(language)
+    merged: list[Cue] = []
+    for chunk in chunks:
+        if merged:
+            previous = merged[-1]
+            gap = chunk.start - previous.end
+            combined = _join_text(previous.text, chunk.text, language)
+            if (
+                (len(chunk.text) <= 2 or len(previous.text) <= 2)
+                and 0.0 <= gap <= cfg.pause_break
+                and len(combined) <= max_chars
+                and chunk.end - previous.start <= cfg.max_duration
+            ):
+                previous.text = combined
+                previous.end = chunk.end
+                continue
+        merged.append(chunk)
+    return merged
+
+
 def _chunk_tokens(tokens: list[_Token], cfg: SubtitleConfig, language: str) -> list[Cue]:
     chunks: list[Cue] = []
     max_chars = cfg.max_chars(language)
@@ -312,13 +525,12 @@ def _chunk_tokens(tokens: list[_Token], cfg: SubtitleConfig, language: str) -> l
 
     while start_index < total:
         end_index = start_index
-        best_break: int | None = None
-        best_break_chars = 0
-
         while end_index < total:
             if end_index > start_index:
                 gap = tokens[end_index].start - tokens[end_index - 1].end
-                if gap > cfg.pause_break:
+                if gap > cfg.pause_break and not _is_bogus_pause(
+                    tokens[end_index - 1], tokens[end_index]
+                ):
                     break
 
             candidate_text = normalize_text(
@@ -332,20 +544,12 @@ def _chunk_tokens(tokens: list[_Token], cfg: SubtitleConfig, language: str) -> l
             if len(candidate_text) > max_chars:
                 # A single oversized token; keep it as one cue rather than loop.
                 break
-
-            if _ends_with(candidate_text, _BREAK_PUNCT):
-                best_break = end_index
-                best_break_chars = len(candidate_text)
             end_index += 1
 
         last = end_index - 1
         if last < start_index:
             last = start_index
-
-        if best_break is not None and best_break < last:
-            min_break_chars = max(8, max_chars // 3)
-            if best_break_chars >= min_break_chars:
-                last = best_break
+        last = _choose_break(tokens, start_index, last, cfg, language, max_chars)
 
         chunk_tokens = tokens[start_index : last + 1]
         text = normalize_text("".join(token.text for token in chunk_tokens))
@@ -359,7 +563,7 @@ def _chunk_tokens(tokens: list[_Token], cfg: SubtitleConfig, language: str) -> l
             )
         start_index = last + 1
 
-    return chunks
+    return _merge_tiny_chunks(chunks, cfg, language)
 
 
 def _join_text(left: str, right: str, language: str) -> str:
